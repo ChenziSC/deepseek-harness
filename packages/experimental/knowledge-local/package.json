@@ -12,7 +12,8 @@
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
   "bin": {
-    "dsh-knowledge": "lib/bin.js"
+    "dsh-knowledge": "lib/bin.js",
+    "dsh-knowledge-maintenance": "lib/maintenance-bin.js"
   },
   "exports": {
     ".": {
@@ -27,12 +28,17 @@
       "types": "./lib/types/bin.d.ts",
       "default": "./lib/bin.js"
     },
+    "./maintenance-bin": {
+      "types": "./lib/types/maintenance-bin.d.ts",
+      "default": "./lib/maintenance-bin.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
     "lib/index.js",
     "lib/invariant.js",
     "lib/bin.js",
+    "lib/maintenance-bin.js",
     "lib/types/**/*.d.ts"
   ],
   "license": "MIT",
@@ -45,11 +51,13 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:^",
+    "@deepseek-ai/dsh-brand": "workspace:^",
     "@deepseek-ai/dsh-experimental-knowledge": "workspace:^",
     "@deepseek-ai/dsh-invariants": "workspace:^"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "workspace:^",
+    "@deepseek-ai/dsh-brand": "workspace:^",
     "@deepseek-ai/dsh-experimental-knowledge": "workspace:^",
     "@deepseek-ai/dsh-invariants": "workspace:^"
   }

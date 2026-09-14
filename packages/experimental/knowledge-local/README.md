@@ -86,6 +86,50 @@ The tokenizer and any requested q8 ONNX weights must already exist in the explic
 
 `--vector-cache-dir` independently enables a build-time SQLite cache addressed by the complete Dense configuration and exact title, section path, and chunk text input. Unchanged inputs reuse byte-identical float32 vectors across document additions, deletions, ordinal changes, and changes limited to source or version metadata; duplicate inputs are encoded once. `--import-vectors-from` first verifies a format-4 index and all payload hashes, requires an Exact `dense.f32le` payload with matching Dense settings, and imports it without modifying the source. Each successful embedding batch is committed to the cache before target payload assembly, so a later build can reuse completed batches after interruption. The final JSON `denseBuild` object reports cache hits, encoded inputs, reuse ratio, imported vectors, and phase timings. Every target still rebuilds SQLite, Exact ordering, and any HNSW graph, and publishes its manifest last.
 
+## Audit knowledge changes offline
+
+`dsh-knowledge-maintenance` runs an operator-initiated, append-only workflow for one Git-backed Generic JSONL corpus. The repository Skill at [`.agents/skills/dsh-knowledge-maintenance`](../../../.agents/skills/dsh-knowledge-maintenance/SKILL.md) coordinates separate Proposer and Reviewer agents; the CLI alone validates durable records, materializes candidates, builds indexes, compares retrieval behavior, and applies an explicitly confirmed source change. Neither component commits, pushes, merges, deploys, or switches the runtime index.
+
+A workspace provides `maintenance.json` beside the corpus:
+
+```json
+{
+  "formatVersion": 1,
+  "corpusPath": "corpus.jsonl",
+  "currentIndexDir": "index",
+  "cacheRoot": ".cache/knowledge-maintenance",
+  "modelCacheDir": "model-cache",
+  "derivedCacheDir": "document-cache",
+  "vectorCacheDir": "vector-cache",
+  "coreValidationCasesPath": "core-validation-cases.jsonl",
+  "embeddingBatchSize": 32,
+  "maxReviewRounds": 3,
+  "targetMaxRank": 5,
+  "maxRecall10Regression": 0.01,
+  "maxNdcg10Regression": 0.01
+}
+```
+
+`create` requires the configured corpus to match Git `HEAD` with no tracked worktree change, then freezes its digest, revision, and current-index fingerprint. Proposal rounds and reviews are created by the Skill roles. The remaining deterministic commands are:
+
+```sh
+dsh-knowledge-maintenance create --workspace ./knowledge-repository --change kc-20260911-policy-refresh --summary "Refresh policy" --intent "Replace stale policy text" --requested-by operator
+dsh-knowledge-maintenance materialize --workspace ./knowledge-repository --change kc-20260911-policy-refresh --round 1
+dsh-knowledge-maintenance preflight --workspace ./knowledge-repository --change kc-20260911-policy-refresh --round 1
+dsh-knowledge-maintenance record-decision --workspace ./knowledge-repository --change kc-20260911-policy-refresh --round 1
+dsh-knowledge-maintenance build-candidate --workspace ./knowledge-repository --change kc-20260911-policy-refresh
+dsh-knowledge-maintenance compare --workspace ./knowledge-repository --change kc-20260911-policy-refresh
+dsh-knowledge-maintenance apply --workspace ./knowledge-repository --change kc-20260911-policy-refresh --confirm kc-20260911-policy-refresh --operator operator
+```
+
+`preflight` treats evidence as untrusted bytes and checks evidence digests, claim links, operation results, validity intervals, replacement relations, and required target, forbidden, and temporal cases without loading an index or model. `build-candidate` fixes tokenizer, chunking, analyzer, Dense, Exact, and HNSW settings from the current manifest. It reuses the configured document and vector caches, imports a retained current Exact payload into the vector cache, removes an incomplete candidate target after failure, and records cache hits, encoded inputs, and whether HNSW was rebuilt.
+
+`compare` loads independent current and candidate providers, sends the same query, resolved `asOf`, strategy, and result limit to both, checks required ranks, forbidden documents, temporal behavior, candidate metadata, and core regression metrics, and writes a detailed ignored report plus immutable `candidate-validation.json`. Explicit reranker cases require a separately frozen reranker configuration and are rejected in this version. `agent` cases run through the Skill's assembled scenario rather than this deterministic retrieval command.
+
+`apply` requires `ready_to_apply`, exact `--confirm` text, a clean unchanged source corpus, unchanged current and candidate index fingerprints, and matching candidate and comparison-report digests. It fsyncs and atomically replaces only the corpus, records `application.json`, and can finish the audit record after an interrupted post-rename step through its ignored pending record. The source remains unchanged on every failure before rename.
+
+The cache root contains materialized corpora, source diffs, candidate indexes, build reports, comparison details, and a per-change command lock. The audit directory contains only the request, evidence references, immutable rounds, final decision, candidate validation, and optional application record. `status` derives progress exclusively from those validated records.
+
 ### Contextual-prefix evaluation tools
 
 Contextual prefixes are retained only as offline evaluation tools. A normal `index` command cannot consume generated prefix records and never reads prefix credentials or calls an LLM. `contextual-statistics` scans every source document and writes only aggregate detector, batching, and token-bound statistics; it does not create SQLite, BM25, Exact, HNSW, generated-prefix, or embedding artifacts. Its default `--sample-modulus 1` tokenizes every document, while a larger value still hashes and validates the complete corpus but estimates chunk-level totals from the deterministic subset selected by document-id hash. `contextual-plan` is for a bounded evaluation corpus and writes a reviewable plan without calling a model. Each request reserves the configured per-prefix content tokens plus 128 output tokens for JSON framing and provider reasoning. `contextual-generate` consumes that exact plan, an explicit OpenAI-compatible endpoint, fixed model identity, cache directory, and cumulative token budgets. The API key is read from the named environment variable and is not written to the plan, cache, records, or errors.
@@ -193,3 +237,4 @@ No direct invalidation; a Consumer owns any request-prefix changes and appends r
 - The mixed Chinese-English analyzer is deterministic and dictionary-free; it does not provide word segmentation, stemming, stop-word removal, synonyms, or learned sparse retrieval.
 - Automatic routing and adaptive reranking use deterministic heuristics rather than a learned classifier; deployments can override the high-level request or the provider threshold.
 - Contextual-prefix generation is an offline evaluation tool, not an index or online retrieval capability. The real-corpus evaluation failed its release thresholds; full-corpus statistics never imply permission to generate full-corpus prefixes.
+- The maintenance CLI does not launch Proposer or Reviewer agents, evaluate `agent` cases, freeze custom reranker runtime settings, publish a candidate index, or perform Git writes. The repository Skill owns agent orchestration and the operator stop point.

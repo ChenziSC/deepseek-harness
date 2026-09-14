@@ -9,6 +9,7 @@
     { "path": "../../../vendor/cosmokit" },
     { "path": "../../../vendor/schemastery" },
     { "path": "../../../vendor/cordis" },
+    { "path": "../../util/brand" },
     { "path": "../knowledge" },
     { "path": "../../runtime-diagnostics/invariants" }
   ]
