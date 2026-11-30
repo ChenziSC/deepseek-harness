@@ -1,40 +1,65 @@
-/** 在 Host 注册浏览器主题偏好及插件启动前使用的配色。 */
+/** Host registration for the browser theme preference and pre-plugin palette. */
+import type {} from '@deepseek-ai/dsh-settings'
+
+import type { Volatile } from '@deepseek-ai/cordis'
+import type { ThemePreference } from './theme-settings.ts'
+import z from '@deepseek-ai/schemastery'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { settingsNamespace } from '@deepseek-ai/dsh-settings'
-import { bootThemeInjection } from './boot-theme.ts'
-import {
-  DEFAULT_PREFERENCE, THEME_SETTINGS_NAMESPACE, ThemeSettingsSchema,
-  type ThemePreference, type ThemeSettings,
-} from './theme-settings.ts'
+import { bootThemeInjections } from './boot-theme.ts'
+import { DEFAULT_PREFERENCE, FONT_SIZE_SPECS, fontSizeSchema, THEME_PREFERENCES } from './theme-settings.ts'
 
 export {
-  DEFAULT_PREFERENCE, THEME_PREFERENCE_FIELD, THEME_PREFERENCES, THEME_SETTINGS_NAMESPACE,
+  DEFAULT_FONT_SIZE, DEFAULT_PREFERENCE, FONT_SIZE_FIELD, FONT_SIZE_MAX, FONT_SIZE_MIN,
+  THEME_PREFERENCE_FIELD, THEME_PREFERENCES, THEME_SETTINGS_NAMESPACE,
   type ThemePreference, type ThemeSettings,
 } from './theme-settings.ts'
 
-const THEME_NAMESPACE = settingsNamespace(THEME_SETTINGS_NAMESPACE)
-
-/** 读取已注册的偏好；没有设置 Provider 时使用 Schema 默认值。 */
-function readPreference(ctx: Context): ThemePreference {
-  const settings = ctx.get('settings')
-  if (settings === undefined) return DEFAULT_PREFERENCE
-  const section = settings.get(THEME_NAMESPACE) as ThemeSettings | undefined
-  if (section === undefined) return DEFAULT_PREFERENCE
-  return section.preference
+/** Runtime preferences projected to the browser. */
+export interface Config {
+  /** Browser palette preference. */
+  preference: Volatile<ThemePreference>
+  /** Browser font size in pixels. */
+  fontSize: Volatile<number>
+  /** Code-block font size in pixels. */
+  codeFontSize: Volatile<number>
+  /** Sidebar terminal font size in pixels. */
+  terminalFontSize: Volatile<number>
+  /** Interface and body text font list; `''` keeps the built-in stack. */
+  textFontFamily: Volatile<string>
+  /** Code font list; `''` keeps the built-in stack. */
+  codeFontFamily: Volatile<string>
+  /** Sidebar terminal font list; `''` keeps the built-in stack. */
+  terminalFontFamily: Volatile<string>
 }
 
-/**
- * 可选设置服务组合进来后注册持久化主题区段，并在每次收集 index 注入项时
- * 提供基于当前偏好的主题引导项。
- * @param ctx - 可能取得设置服务的 Host 上下文。
+/** Live theme and typography preferences. */
+export const Config = z.object({
+  preference: z.union([...THEME_PREFERENCES]).default(DEFAULT_PREFERENCE).volatile(),
+  fontSize: fontSizeSchema(FONT_SIZE_SPECS.text).volatile(),
+  codeFontSize: fontSizeSchema(FONT_SIZE_SPECS.code).volatile(),
+  terminalFontSize: fontSizeSchema(FONT_SIZE_SPECS.terminal).volatile(),
+  textFontFamily: z.string().default('').volatile(),
+  codeFontFamily: z.string().default('').volatile(),
+  terminalFontFamily: z.string().default('').volatile(),
+})
+
+/** Supply the current palette before browser plugins start.
+ * @param ctx Host plugin context.
+ * @param config Validated live theme preferences.
  */
-export function apply(ctx: Context): void {
-  ctx.inject(['settings'], (settingsCtx) => {
-    settingsCtx.settings.register(THEME_NAMESPACE, ThemeSettingsSchema)
-  })
+export function apply(ctx: Context, config: Config): void {
+  ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
   ctx.on('webserver/index-inject', (table) => {
-    table.push(bootThemeInjection(readPreference(ctx)))
-  })
+    table.push(...bootThemeInjections(config.preference.get(), {
+      text: config.fontSize.get(),
+      code: config.codeFontSize.get(),
+      terminal: config.terminalFontSize.get(),
+    }, {
+      text: config.textFontFamily.get(),
+      code: config.codeFontFamily.get(),
+      terminal: config.terminalFontFamily.get(),
+    }))
+  }, { prepend: true })
 }

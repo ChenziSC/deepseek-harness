@@ -5,31 +5,39 @@
  * official DeepSeek route. The step reuses that page's credential editor in
  * the onboarding plugin's shared modal, so the key is entered once.
  */
-
-import { useEffect } from 'react'
+import type { TrackProductEvent } from '@deepseek-ai/dsh-client-product-analytics/client'
+import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import type { IApiClient } from '@deepseek-ai/dsh-api-remotes/client'
-import type { SnapshotStore } from '@deepseek-ai/dsh-client-runtime/client'
-import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { InjectFace, PropsRuntime, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ModelsSettingsState, ModelsSettingsStore } from './store.ts'
 import { onboardingReadiness } from './store.ts'
+import type { ModelsOperations } from './operations.ts'
 import type { SettingsSchemaOperations } from './schema-operations.ts'
 import { ProviderEditor } from './ProviderEditor.tsx'
+import type {} from './slot-contract.ts'
 import type { en } from './locales.ts'
 import { OnboardingModal } from './OnboardingModal.tsx'
 import styles from './DeepSeekOnboardingDialog.module.css'
 
 /** Registration-side dependencies of {@link DeepSeekOnboardingDialog}. */
 export interface DeepSeekOnboardingInjected {
+  /** Desktop-only event collection. */
+  track?: TrackProductEvent
   hooks: {
     /** Shared Models-page join state, bound by the slot renderer. */
     models: SnapshotStore<ModelsSettingsState>
+    /**
+     * Whether first-run setup should show automatically; the step reads it once when it mounts, so a later change
+     * never withdraws a step that already took its turn. Explicit requests remain available.
+     */
+    automatic: ObservableSnapshot<boolean>
   }
   /** Shared Models-page join controller. */
   controller: ModelsSettingsStore
-  /** Existing wire face reused by the Models credential editor. */
-  api: Pick<IApiClient, 'settings' | 'credentials' | 'llm'>
-  /** 设置 Schema 与不可变路径操作回调。 */
+  /** The Host operations the reused Models credential editor writes through. */
+  operations: ModelsOperations
+  /** Settings schema and immutable path callbacks. */
   schema: SettingsSchemaOperations
   /** Feature copy. */
   t: (key: keyof typeof en) => string
@@ -37,7 +45,7 @@ export interface DeepSeekOnboardingInjected {
 
 /** Slot owner props plus the feature's injected dependencies. */
 export type DeepSeekOnboardingDialogProps =
-  PropsRuntime<'settings.onboarding'> & InjectFace<DeepSeekOnboardingInjected>
+  PropsRuntime<'settings.onboarding'> & PropsRenderSlots<'settings.models.sign-in'> & InjectFace<DeepSeekOnboardingInjected>
 
 /* v8 ignore next 3 -- closed-union defaults only defend future source widening */
 function assertNever(_value: never): never {
@@ -51,28 +59,36 @@ function assertNever(_value: never): never {
  * @returns the onboarding modal or null when onboarding needs no intervention.
  */
 export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): ReactNode {
-  const { complete, controller, useModels, api, schema, t } = props
+  const { complete, controller, useModels, useAutomatic, operations, schema, t, renderSlot, explicit = false } = props
+  const [apiKey, setApiKey] = useState(explicit)
+  const automaticOnMount = useAutomatic(value => value)
+  const [automatic] = useState(automaticOnMount)
   const state = useModels(snapshot => snapshot)
   const readiness = onboardingReadiness(state)
 
   useEffect(() => {
-    if (state.status === 'idle') void controller.load()
-  }, [controller, state.status])
+    if ((automatic || explicit) && state.status === 'idle') void controller.load()
+  }, [controller, state.status, automatic, explicit])
 
   useEffect(() => {
     if (
-      readiness.kind === 'adapter-absent'
-      || readiness.kind === 'provider-ready'
+      (!automatic && !explicit)
+      || readiness.kind === 'adapter-absent'
+      || (!explicit && readiness.kind === 'provider-ready')
       || readiness.kind === 'unavailable'
     ) complete()
-  }, [complete, readiness.kind])
+  }, [complete, readiness.kind, explicit, automatic])
+
+  if (!automatic && !explicit) return null
 
   switch (readiness.kind) {
     case 'loading':
     case 'adapter-absent':
-    case 'provider-ready':
     case 'unavailable':
       return null
+    case 'provider-ready':
+      if (!explicit) return null
+      break
     case 'credential-missing':
       break
     /* v8 ignore next -- every current readiness variant is handled above */
@@ -96,7 +112,7 @@ export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): 
     void controller.load()
   }
 
-  return (
+  const editor = (
     <OnboardingModal title={t('onboardingTitle')}>
       <p className={styles.description}>{t('onboardingDescription')}</p>
       <div className={styles.editor}>
@@ -106,19 +122,21 @@ export function DeepSeekOnboardingDialog(props: DeepSeekOnboardingDialogProps): 
           namespace={namespace}
           schema={schema}
           settingsPath={row.entry.settingsPath}
-          api={api}
+          operations={operations}
           t={t}
           readOnly={false}
           hideTitle
           credentialOnly
+          onSubmitCredential={() => { props.track?.('api_key_save_click', {}) }}
           credentialRequired
           autoFocusCredential
-          cancelLabel="onboardingLater"
-          submitLabel="onboardingSave"
-          submitBusyLabel="onboardingSaving"
+          cancelLabelKey="onboardingLater"
+          submitLabelKey="onboardingSave"
+          submitBusyLabelKey="onboardingSaving"
           onClose={finishCredential}
         />
       </div>
     </OnboardingModal>
   )
+  return apiKey ? editor : renderSlot('settings.models.sign-in', { complete, useApiKey: () => { setApiKey(true) } }, { fallback: editor })
 }

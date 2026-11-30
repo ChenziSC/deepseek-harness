@@ -6,18 +6,26 @@
  * registers the view tab into a real SlotRegistry ring. Skips when dist/ is
  * not built (`pnpm --filter @deepseek-ai/dsh-client-ui-trajectory bundle`).
  */
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { stubSettingsScope } from '@deepseek-ai/dsh-client-test-runtime'
-import { afterEach, describe, expect, it } from 'vitest'
-import {
-  ConversationEventRegistry, ConversationViewRegistry, SlotRegistry,
-} from '@deepseek-ai/dsh-client-runtime/client'
+import { stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest'
+import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 
 const PLUGIN_ID = '@deepseek-ai/dsh-client-ui-trajectory'
 
-interface Handoff { id: string; factory: (require: (spec: string) => unknown) => Record<string, unknown> }
+interface Handoff {
+  id: string
+  factory: (require: (spec: string) => unknown) => Record<string, unknown>
+  meta?(): {
+    stylesheets?: Readonly<Record<string, {
+      text(context: { asset(reference: string): string }): string
+    }>>
+  }
+}
 type Win = { __ModuleLoader__?: { load(h: Handoff): void } }
 
 function readBundle(): string | undefined {
@@ -50,8 +58,10 @@ describe('tsdown client artifact', () => {
       ['react', await import('react')],
       ['react/jsx-runtime', await import('react/jsx-runtime')],
       ['react-dom', await import('react-dom')],
-      ['@deepseek-ai/dsh-client-runtime/client', await import('@deepseek-ai/dsh-client-runtime/client')],
-      ['@deepseek-ai/dsh-client-ui-primitives', await import('@deepseek-ai/dsh-client-ui-primitives')],
+      ['@tanstack/react-virtual', await import('@tanstack/react-virtual')],
+      ['@deepseek-ai/dsh-client-store', await import('@deepseek-ai/dsh-client-store')],
+      ['@deepseek-ai/dsh-client-ui-conversation/client', await import('@deepseek-ai/dsh-client-ui-conversation/client')],
+      ['@deepseek-ai/dsh-client-ui-primitives/client', await import('@deepseek-ai/dsh-client-ui-primitives/client')],
     ])
     const exports = handoff!.factory((spec) => {
       if (!modules.has(spec)) throw new Error(`unexpected require: ${spec}`)
@@ -65,16 +75,16 @@ describe('tsdown client artifact', () => {
     expect(handoff.id).toBe(PLUGIN_ID)
     expect(exports.apply).toBeTypeOf('function')
     expect(exports.inject).toEqual([
-      'slots', 'conversationEvents', 'conversationViews', 'sessions', 'locale',
+      'slots', 'sessions', 'uiSession', 'uiConversation', 'locale', 'remote', 'remote.toolResults',
     ])
   })
 
   it.skipIf(code === undefined)('mounted as an object plugin, apply registers the view tab on the real ring', async () => {
     const { exports } = await loadArtifact()
     const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
     const slots = new SlotRegistry(ctx)
-    await ctx.plugin(ConversationEventRegistry).await()
-    await ctx.plugin(ConversationViewRegistry).await()
+    ctx.provide('uiSession', { provide: () => () => {} } as never)
     // The conversation entry's role: the ring must be declared before riders land.
     slots.register({
       name: 'root',
@@ -84,16 +94,18 @@ describe('tsdown client artifact', () => {
     // entry, so the binding stays deliberately empty. The locale plugin backs
     // the locale-aware view tab label (its settings scope needs a connection
     // handle and the Host-facing settings/remote seams).
-    ctx.provide('sessions', { binding: () => undefined })
+    const sessions = { binding: () => undefined }
+    ctx.provide('sessions', sessions)
+    const uiConversation = new UiConversation(ctx, sessions as never)
+    const { events, views } = uiConversation
     ctx.provide('connection', { api: { settings: {} }, isLoopback: false } as never)
     ctx.provide('remote', { $on: () => () => {} } as never)
-    ctx.provide('settingsScope', { bind: () => stubSettingsScope().scope } as never)
+    ctx.provide('remote.toolResults', {})
+    ctx.provide('configForms', { developerTools: { enabled: createSnapshotStore(true) }, get: () => stubConfigForm().scope } as never)
     const locale = await import('@deepseek-ai/dsh-client-locale/client')
-    ctx.plugin({ inject: [...locale.inject], apply: locale.apply })
+    await ctx.plugin({ inject: [...locale.inject], apply: locale.apply })
     const fiber = ctx.plugin(exports as { apply: (ctx: Context) => void })
     await fiber.await()
-    const events = ctx.get('conversationEvents') as ConversationEventRegistry
-    const views = ctx.get('conversationViews') as ConversationViewRegistry
     expect(slots.entries('conversation.view').map(e => e.options.id)).toEqual(['trajectory'])
     expect(events.entries().length).toBeGreaterThan(0)
     expect(views.entries()).toHaveLength(1)
@@ -103,9 +115,23 @@ describe('tsdown client artifact', () => {
     expect(views.entries()).toEqual([])
   })
 
-  it.skipIf(code === undefined)('injects plugin-tagged module CSS during factory execution', async () => {
-    await loadArtifact()
-    const tags = document.querySelectorAll(`style[data-plugin=${JSON.stringify(PLUGIN_ID)}]`)
-    expect(tags.length).toBeGreaterThan(0)
+  it.skipIf(code === undefined)('provides stylesheet text through metadata without injecting it during factory execution', async () => {
+    const before = [...document.querySelectorAll('style')]
+    const { handoff } = await loadArtifact()
+    expect([...document.querySelectorAll('style')]).toEqual(before)
+    expect(typeof handoff.meta).toBe('function')
+    const stylesheets = handoff.meta!().stylesheets
+    expect(stylesheets).toBeDefined()
+    const resources = Object.entries(stylesheets!)
+    expect(resources.length).toBeGreaterThan(0)
+    for (const [path, stylesheet] of resources) {
+      expect(path).toMatch(/^src\/client\/.+\.css$/u)
+      expect(typeof stylesheet.text).toBe('function')
+      const text = stylesheet.text({ asset: reference => reference })
+      expect(text).toBeTypeOf('string')
+      expect(text.trim().length).toBeGreaterThan(0)
+      expect(text).toMatch(/\{[^}]+\}/)
+    }
+    expect([...document.querySelectorAll('style')]).toEqual(before)
   })
 })

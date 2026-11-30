@@ -1,5 +1,5 @@
 /**
- * 有序 system 段、动态上下文、Tool schema 与 Prompt 变量的注册表。
+ * Registry for ordered system sections, dynamic context, tool schemas, and prompt variables.
  *
  * @module @deepseek-ai/dsh-system-prompt
  */
@@ -8,7 +8,14 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { AnonymousEntries, NamedEntries, ScopedLayers, scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { ScopeKey, ScopeLayer, Scoped } from '@deepseek-ai/dsh-scope'
-import type { ContextSnapshotSection, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { createMessage } from '@deepseek-ai/dsh-llm'
+import type { ContextSnapshotSection, SystemMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { Session, SurfaceIntent } from '@deepseek-ai/dsh-session'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import { assembleSystemAdmission, assertDistinctSections } from './admission.ts'
+import { sectionAdmissionsDefinition } from './projection.ts'
+import type { RenderedSection } from './admission.ts'
+import type { SectionAdmissions } from './projection.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -16,12 +23,13 @@ declare module '@deepseek-ai/cordis' {
   }
 
   interface Events {
-    // 中文说明：对已组装段、上下文、Tool 和变量执行专家 waterfall；分发按 scope 过滤，
-    // 返回值具有最终权威。signal 只控制本次组装；complete 段会在 waterfall 后恢复。
     /**
-     * Expert waterfall over the assembled sections, contexts, tools, and variables.
+     * Presentation waterfall over assembled sections, contexts, and variables.
      * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): scoped listeners
-     * receive only that scope's assemblies. The returned value is authoritative.
+     * receive only that scope's assemblies. Returned section text determines updates;
+     * omitting a previously admitted section leaves its instructions unchanged.
+     * Empty text withdraws its instructions; registration disposal retires it.
+     * Tool declarations remain provider-owned.
      * A supplied signal controls only this explicit assembly request and must not
      * be retained to control later turns. A registered complete section is
      * restored after this waterfall, so listeners cannot add to or replace
@@ -30,8 +38,7 @@ declare module '@deepseek-ai/cordis' {
      * @param context - the caller's per-assembly context.
      * @mode waterfall
      */
-    'system-prompt/assemble'(this: Scoped<SystemPrompt>, assembly: PromptAssembly, context: AssembleContext, next: () => Promise<PromptAssembly>): Promise<PromptAssembly>
-    // 中文说明：任一 Prompt Provider 变化时发出；全局变化影响所有 scope，因此不做过滤。
+    'system-prompt/assemble'(this: Scoped<SystemPrompt>, assembly: PromptPresentation, context: AssembleContext, next: () => Promise<PromptPresentation>): Promise<PromptPresentation>
     /**
      * Emitted when any prompt provider changes. This registry notification is
      * unfiltered because a global change affects every scope.
@@ -41,9 +48,10 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-// 中文说明：一次 Prompt assembly 使用的可合并扩展上下文；scope 选择参与者，signal 控制请求。
 /** Merge-extensible context for one prompt assembly. */
 export interface AssembleContext {
+  /** Session receiving system updates; omission produces a registry-only presentation. */
+  session?: Session
   /**
    * Scope whose providers and waterfall listeners participate. When absent,
    * only global providers and subject-less listeners participate.
@@ -53,63 +61,96 @@ export interface AssembleContext {
   signal?: AbortSignal
 }
 
-// 中文说明：一个贡献给 system prompt 的注册表输入；按 order 排序，可动态求值，complete
-// 会把该段作为唯一 system prompt。
 /** One contributed section of the system prompt (registry input). */
 export interface PromptSection {
-  /** Unique name — a duplicate registration throws (see {@link SystemPrompt.section}). */
+  /** Logical source name; the nearest scope and latest registration in that scope win. */
   readonly name: string
   /**
-   * Sections are concatenated in ascending order. Convention: `-100` is the
-   * harness identity, `0` the deployment persona, tool guidance uses 100–199;
-   * other negative orders also render before the persona.
+   * Sections are concatenated in ascending order. Equal orders use code-unit
+   * name order.
    */
   readonly order: number
   /**
-   * Static text or a provider evaluated at each assembly with that assembly's
-   * {@link AssembleContext}. The text may reference `{{variable}}`s — they are
-   * interpolated later, by {@link renderPrompt}.
+   * Static text or a provider evaluated with that assembly's {@link AssembleContext}
+   * only while this registration is effective. The text may reference `{{variable}}`s — they are
+   * interpolated later unless `interpolate` is false, then trimmed before rendering
+   * and admission. Interior whitespace is preserved.
    */
   readonly text: string | ((context: AssembleContext) => string)
+  /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
+  readonly interpolate?: boolean
   /**
    * Treat this contribution as the complete system prompt. Assembly still
    * runs the cooperative waterfall so tools, contexts, and variables can be
    * resolved, then restores this exact section as the sole prompt section.
+   * Admission appends prospective supersession notices on entry, changes,
+   * and exit; earlier messages retain their positions until compaction.
    * More than one effective complete section makes assembly fail.
    */
   readonly complete?: boolean
+  /** Optional trimmed notice before changed text; blank text suppresses this notice. */
+  readonly replacement?: string
+  /**
+   * Literal notice, nonempty after trimming, sent when no visible registration remains
+   * to Sessions that previously admitted this name. The last disposed definition captured
+   * by the Session supplies the notice; omission uses a notice naming the section.
+   * A remaining or newly registered definition is compared as ordinary source text.
+   */
+  readonly retirement?: string
 }
 
-// 中文说明：动态模型上下文会物化为持久 user-role 快照，按 order 排序，空文本不贡献内容。
+/**
+ * Live Cordis registration shared with the Sessions that captured its definition.
+ * Disposal order selects the final retirement notice when all captured owners leave.
+ */
+interface SectionRegistration {
+  readonly definition: PromptSection
+  /** Undefined while live; otherwise the service-local disposal order. */
+  disposedAt?: number
+}
+
 /** Dynamic model context materialized as a durable user-role snapshot. */
 export interface PromptContext {
   /** Unique name — a duplicate registration throws (see {@link SystemPrompt.context}). */
   readonly name: string
   /** Contexts are joined in ascending order. */
   readonly order: number
-  /** Static text or a provider evaluated for each assembly. Empty text contributes nothing. */
+  /** Static text or a provider evaluated at assembly and admission refresh. Empty text contributes nothing. */
   readonly text: string | ((context: AssembleContext) => string)
+  /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
+  readonly interpolate?: boolean
+  /** Keep this operational context when optional runtime context is disabled. */
+  readonly required?: boolean
 }
 
-// 中文说明：assembly 中已经解析文本、但尚未插值的 PromptSection。
 /** One section of an assembly: {@link PromptSection} with its text resolved. */
 export interface AssembledSection {
+  /** This contribution exclusively supersedes earlier system-prompt sections from admission onward. */
+  complete?: boolean
+  /** Notice preceding an ordinary update to this section. */
+  replacement?: string
+  /** This literal text retires a disposed registration. */
+  retire?: boolean
+  /** Placement retained for canonical history reconstruction. */
+  order: number
   /** The contributing section's unique name. */
   name: string
   /** The resolved (but not yet interpolated) section text. */
   text: string
+  /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
+  interpolate?: boolean
 }
 
-// 中文说明：一项已解析、尚未进行变量插值的动态上下文贡献。
 /** One resolved dynamic context contribution. */
 export interface AssembledContext {
   /** The contributing context's unique name. */
   name: string
   /** The resolved text before variable interpolation. */
   text: string
+  /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
+  interpolate?: boolean
 }
 
-// 中文说明：一次 assembly 可见的 Tool schema，以及配置校验使用的限制前名称集合。
 /** Tool schemas visible in one assembly and their pre-restriction name set. */
 export interface ToolProviderResult {
   /** The schemas this provider contributes to THIS assembly. */
@@ -118,38 +159,109 @@ export interface ToolProviderResult {
   readonly knownNames?: readonly string[]
 }
 
-// 中文说明：可合并扩展的模型输入；段和上下文渲染时再插值，Tool 已规范排序。
 /**
- * Merge-extensible assembled model input. Sections and contexts remain
- * uninterpolated until rendered; tools are already in canonical order.
+ * Prompt text contributions that the assembly waterfall may transform.
+ * Sections and contexts remain uninterpolated until rendered; tool
+ * declarations are owned by their providers.
  */
-export interface PromptAssembly {
+export interface PromptPresentation {
   sections: AssembledSection[]
   contexts: AssembledContext[]
-  tools: ToolSchema[]
   variables: Record<string, string | undefined>
 }
 
-/**
- * 部署 persona 的段名与顺序。组合可以替换这个槽位：Agent preset 用自己的 persona 遮蔽
- * 部署 persona。两侧使用同一个段名才能实现替换而不是产生重复，因此这里导出该名称。
- */
-export const PERSONA_SECTION = 'deployment:persona'
+/** One `system/message` write that admits captured sections into a Session. */
+export interface SystemUpdate {
+  readonly message: SystemMessage
+  readonly intent: SurfaceIntent<'system/message'>
+}
 
-/** persona 槽位的 Prompt 顺序；这是模型读取的第一个部署段。 */
-export const PERSONA_ORDER = 0
+/** Completed model inputs: the presentation plus tool declarations in canonical order. */
+export interface PromptAssembly extends PromptPresentation {
+  /**
+   * Compare the captured sections with the Session's committed state at the time of the call.
+   * Append the returned writes in order, without yielding, before each model attempt.
+   * A retry returns only the rebuild that compaction requires; an assembly without a Session returns none.
+   * @param retry - whether an earlier attempt of the step already committed this assembly.
+   */
+  systemUpdates: (retry: boolean) => readonly SystemUpdate[]
+  tools: ToolSchema[]
+}
 
-/** 合法变量名，即花括号之间允许的写法。 */
+const SECTION_ORDERS = {
+  HARNESS_IDENTITY: -1000,
+  DEPLOYMENT_PERSONA_PREFIX: 0,
+  PLAN_POLICY: 500,
+  TEAM_POLICY: 600,
+  PTC_ONLY: 800,
+  FILE_REFERENCE: 900,
+  TOOL_BASH: 1000,
+  TOOL_PWSH: 1010,
+  TOOL_READ: 1100,
+  TOOL_WRITE: 1200,
+  TOOL_EDIT: 1300,
+  TOOL_APPLY_PATCH: 1350,
+  TOOL_GLOB: 1400,
+  TOOL_GREP: 1500,
+  TOOL_JOBS: 1600,
+  TOOL_PTY: 1700,
+  TOOL_PTY_PANEL: 1710,
+  TOOL_WEB_SEARCH: 2000,
+  TOOL_WEB_FETCH: 2100,
+  TOOL_LSP: 2200,
+  TOOL_SESSION_QUERY: 2300,
+  TOOL_GOAL: 2400,
+  TOOL_SCHEDULE: 2500,
+  TOOL_WORKFLOW: 2600,
+  TOOL_RALPH: 2700,
+  TOOL_SUBAGENT: 2800,
+  TOOL_REPORT: 2900,
+  TOOL_COMPUTER_USE: 3000,
+  MCP_SERVERS: 3100,
+  TOOLS_SDK: 5000,
+  DELIVERABLE_FILE_REFERENCES: 9000,
+  STRUCTURED_OUTPUT: 9900,
+  // Local paths and endpoints follow reusable instructions.
+  HARNESS_SOURCE: 10000,
+  WEB_SURFACE: 10100,
+  DEPLOYMENT_PERSONA_SUFFIX: 10200,
+} as const
+
+/** Name of a centrally allocated prompt-section position. */
+export type PromptSectionOrderName = keyof typeof SECTION_ORDERS
+
+const CONTEXT_ORDERS = {
+  WORKING_DIRECTORY: 100,
+  SANDBOX_POLICY: 110,
+  APPROVAL_POLICY: 115,
+  SUBAGENT_DELEGATION: 120,
+  // Process-specific paths and endpoints stay out of the cached system prompt.
+  HARNESS_SOURCE: 200,
+  WEB_SURFACE: 210,
+  PLUGIN_CLIS: 220,
+} as const
+
+/** Name of a centrally allocated runtime-context position. */
+export type PromptContextOrderName = keyof typeof CONTEXT_ORDERS
+
+/** Persona prefix name for deployment defaults and ordinary scoped section overrides. */
+export const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
+
+/** Persona suffix name for deployment defaults and independent scoped section overrides. */
+export const PERSONA_SUFFIX_SECTION = 'deployment:persona-suffix'
+
+/** Valid variable names: how they are written between the braces. */
 const VARIABLE_NAME = /^[a-z][a-z0-9_]*$/
 
-/** 扫描位置处完整的 `{{...}}` 引用组，内容稍后校验。 */
+/** A complete `{{...}}` reference group at the scan position (validated after). */
 const GROUP_AT = /^\{\{([^{}]*)\}\}/
 
-/** {@link Config.toolOrder} 为未列出 Tool 保留的标记。 */
+/** Reserved {@link Config.toolOrder} marker for unlisted tools. */
 export const TOOL_ORDER_REST = '<unlisted-tools>'
 
 /**
- * 校验重复名称和必需的 {@link TOOL_ORDER_REST} 标记。插件尚未加载，因此已注册名称稍后校验。
+ * Validate duplicate names and the required {@link TOOL_ORDER_REST} marker.
+ * Registered names are checked later because plugins have not loaded yet.
  */
 function validateToolOrder(toolOrder: string[] | undefined): string[] | undefined {
   if (toolOrder === undefined) return undefined
@@ -165,8 +277,9 @@ function validateToolOrder(toolOrder: string[] | undefined): string[] | undefine
 }
 
 /**
- * 应用配置的 Tool 顺序，并在 {@link TOOL_ORDER_REST} 处按字典序插入未列出的 Tool。
- * 配置中的未知名称会失败；已知但受限制的名称可以缺省。
+ * Apply configured tool order, inserting unlisted tools lexicographically at
+ * {@link TOOL_ORDER_REST}. Unknown configured names fail; known but restricted
+ * names may be absent.
  */
 function orderTools(tools: ToolSchema[], toolOrder: string[] | undefined, knownNames: ReadonlySet<string>): ToolSchema[] {
   const reserved = tools.find(tool => tool.name === TOOL_ORDER_REST)
@@ -184,84 +297,107 @@ function orderTools(tools: ToolSchema[], toolOrder: string[] | undefined, knownN
     name === TOOL_ORDER_REST ? rest : tools.filter(tool => tool.name === name))
 }
 
-/** 按 code unit 比较名称，与 locale 无关，因此所有机器上的顺序一致。 */
-function compareToolNames(a: ToolSchema, b: ToolSchema): number {
-  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+/** Code-unit name comparison — locale-independent, so the order is identical on every machine. */
+function compareNames(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
 }
 
-// 中文说明：插件配置定义部署方编写的 system prompt 片段。下方公共 JSDoc 保持英文，
-// 因为配置目录生成器会逐字抽取它；中文配置参考页通过文档配对维护。
-/** Plugin config: the deployment-authored fragment of the system prompt (see {@link Config.persona} for its contract). */
+/** Order prompt sections by their explicit placement, then deterministically by name. */
+function comparePromptSections(a: PromptSection, b: PromptSection): number {
+  return a.order - b.order || compareNames(a.name, b.name)
+}
+
+/** Order tool schemas lexicographically by name. */
+function compareToolNames(a: ToolSchema, b: ToolSchema): number {
+  return compareNames(a.name, b.name)
+}
+
+/** Plugin config: the deployment-authored fragment of the system prompt (see {@link Config.personaPrefix} for its contract). */
 export interface Config {
   /** Include the fixed DeepSeek Harness identity before the deployment persona (default true). */
   includeHarnessIdentity?: boolean
-  /** Include dynamic runtime-context snapshots in model history (default true). */
+  /** Include optional runtime-context snapshots in model history (default true); required context remains. */
   includeRuntimeContext?: boolean
   /**
-   * Deployment-wide order-0 persona template. A scoped section named
-   * `deployment:persona` shadows it; `{{variable}}` references are strict.
+   * Deployment-wide persona prefix template before first-party guidance. A section
+   * named {@link PERSONA_PREFIX_SECTION} can override it; `{{variable}}` references are strict.
    */
-  persona?: string
+  personaPrefix?: string
+  /**
+   * Persona suffix template after first-party guidance. A section named
+   * {@link PERSONA_SUFFIX_SECTION} can override it; `{{variable}}` references are strict. Defaults to empty.
+   */
+  personaSuffix?: string
   /**
    * Model-facing tool names in order, with {@link TOOL_ORDER_REST} exactly once.
-   * Invalid fields fail at load and unknown names fail at assembly; known names
-   * hidden in one scope may be absent there. Omitted means lexicographic order.
+   * Invalid fields fail at load. At assembly each listed name must be offered
+   * by the scope's own or inherited contributions or declared by its root, and
+   * any other name fails the assembly; a known name the scope does not declare
+   * is absent from its order. Omitted means lexicographic order.
    */
   toolOrder?: string[]
 }
 
 /**
- * 插值严格的 `{{variable}}` 引用，删除空段，并用空行连接其余段。格式错误、未知或值为
- * undefined 的引用会抛错；后面没有 `}}` 的孤立 `{{` 按普通文本处理；替换后的值不再扫描。
- * @param assembly - 要渲染其段和变量的 assembly。
- * @returns 渲染后的 Prompt；全部段为空时返回 `''`。
+ * Interpolate strict `{{variable}}` references, trim each section, drop empty
+ * text, and join the rest with blank lines. Sections with `interpolate: false` retain literal
+ * text except for surrounding whitespace. Malformed, unknown, or undefined
+ * references in other sections throw; a lone `{{` without any later `}}` is
+ * literal prose, and substituted values are not scanned again.
+ * @param assembly - the assembly whose sections and variables to render.
+ * @returns the rendered prompt, or `''` when all sections are empty.
  */
 export function renderPrompt(assembly: PromptAssembly): string {
-  return assembly.sections
-    .map(section => interpolate(section, assembly.variables, 'section'))
+  return assembly.sections.filter(section => !section.retire)
+    .map(section => section.interpolate === false ? section.text : interpolate(section, assembly.variables, 'section'))
+    .map(text => text.trim())
     .filter(text => text.length > 0)
     .join('\n\n')
 }
 
 /**
- * 渲染完整动态上下文快照。
- * @param assembly - 要渲染其上下文和变量的 assembly。
- * @returns 当前完整快照；没有活动上下文时返回 `''`。
+ * Render the complete dynamic context snapshot, preserving literal contributions.
+ * @param assembly - the assembly whose contexts and variables to render.
+ * @returns the current full snapshot, or `''` when no context is active.
  */
 export function renderContextSnapshot(assembly: PromptAssembly): string {
   return joinContextSections(renderContextSections(assembly))
 }
 
 /**
- * 已渲染段列表对应的模型可见快照文本。
+ * The model-facing snapshot text for an already-rendered section list.
  *
- * 同时需要各段的调用方只渲染一次，再在这里连接，避免一次请求对每个上下文插值两遍。
- * @param sections - {@link renderContextSections} 返回的段。
- * @returns 当前完整快照；没有活动上下文时返回 `''`。
+ * A caller that also needs the sections renders them once and joins here, so a
+ * request does not interpolate every context twice.
+ * @param sections - sections from {@link renderContextSections}.
+ * @returns the current full snapshot, or `''` when no context is active.
  */
 export function joinContextSections(sections: readonly ContextSnapshotSection[]): string {
   const body = sections.map(section => section.text).join('\n\n')
   if (body.length === 0) return ''
-  // 下方英文会作为动态 user-role 快照前言发送给模型。中文译文：“当前运行时上下文。
-  // 此快照取代之前的运行时上下文快照。”运行时原文保持不变，以维持已记录的模型行为。
   return `Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n${body}`
 }
 
 /**
- * 同一份快照，但保留组装它的具名贡献。
+ * The same snapshot, kept as the named contributions it was assembled from.
  *
- * {@link renderContextSnapshot} 将这些贡献连接后交给模型；展示快照的消费者使用这些名称
- * 把各部分归因到贡献它的子系统，无需重新拆分已连接文本。
- * @param assembly - 要渲染其上下文和变量的 assembly。
- * @returns 每个渲染为非空文本的贡献上下文对应一个条目。
+ * {@link renderContextSnapshot} joins these for the model; a consumer that
+ * presents the snapshot uses them to attribute each part to the subsystem that
+ * contributed it, without re-splitting the joined prose. Contributions with
+ * `interpolate: false` preserve literal text instead of resolving prompt variables.
+ * @param assembly - the assembly whose contexts and variables to render.
+ * @returns one entry per contributing context that rendered to non-empty text.
  */
 export function renderContextSections(assembly: PromptAssembly): ContextSnapshotSection[] {
   return assembly.contexts
-    .map(context => ({ name: context.name, text: interpolate(context, assembly.variables, 'context') }))
+    .map(context => ({
+      name: context.name,
+      text: context.interpolate === false ? context.text : interpolate(context, assembly.variables, 'context'),
+    }))
     .filter(section => section.text.length > 0)
 }
 
-/** 插值一个段或上下文，并把诊断归因到拥有它的输入。 */
+/** Interpolate one section or context and attribute diagnostics to its owning input. */
 function interpolate(
   input: AssembledSection | AssembledContext,
   variables: Record<string, string | undefined>,
@@ -273,7 +409,7 @@ function interpolate(
   for (let open = text.indexOf('{{'); open >= 0; open = text.indexOf('{{', last)) {
     const group = GROUP_AT.exec(text.slice(open))
     if (group === null) {
-      // 后面存在闭合花括号时属于格式错误；否则按普通文本处理。
+      // A later closing brace makes this malformed; otherwise it is literal prose.
       if (text.indexOf('}}', open + 2) >= 0) {
         throw new Error(`malformed prompt variable reference at "${text.slice(open, open + 16)}…" in ${kind} "${input.name}" (references are complete simple {{name}} groups)`)
       }
@@ -281,12 +417,12 @@ function interpolate(
       last = open + 2
       continue
     }
-    // `{{}}` 产生空名称，按引用格式错误处理。
+    // `{{}}` yields an empty name and follows the malformed-reference path.
     const name = group[0].slice(2, -2)
     if (!VARIABLE_NAME.test(name)) {
       throw new Error(`malformed prompt variable reference "{{${name}}}" in ${kind} "${input.name}" (variable names match ${String(VARIABLE_NAME)})`)
     }
-    // 不通过 Object.prototype 解析未注册名称。
+    // Do not resolve unregistered names through Object.prototype.
     if (!Object.hasOwn(variables, name)) {
       const known = Object.keys(variables)
       throw new Error(`unknown prompt variable "{{${name}}}" in ${kind} "${input.name}"; registered variables: ${known.length > 0 ? known.join(', ') : '(none)'}`)
@@ -301,28 +437,35 @@ function interpolate(
   return result + text.slice(last)
 }
 
-/** 存储在一个 Prompt layer 中的 Tool schema Provider。 */
+/** Resolve one registered runtime fact without assembling sections or tools. */
+function resolveContext(entry: PromptContext, context: AssembleContext): AssembledContext {
+  return {
+    name: entry.name,
+    text: typeof entry.text === 'function' ? entry.text(context) : entry.text,
+    ...entry.interpolate !== undefined ? { interpolate: entry.interpolate } : {},
+  }
+}
+
+/** One tool-schema provider stored in a prompt layer. */
 type ToolProvider = (context: AssembleContext) => ToolProviderResult
 
-/** 存储在一个 Prompt layer 中的 Prompt 变量 Provider。 */
+/** One prompt-variable provider stored in a prompt layer. */
 type VariableProvider = (context: AssembleContext) => string | undefined
 
-/** 一个全局或 scoped layer 拥有的全部 Prompt 注册。 */
+/** All prompt registrations owned by one global or scoped layer. */
 class PromptLayer implements ScopeLayer {
-  readonly sections: NamedEntries<PromptSection>
+  /** Same-name registrations in insertion order; disposal removes the exact entry. */
+  readonly sections = new Map<string, SectionRegistration[]>()
   readonly contexts: NamedEntries<PromptContext>
   readonly runtimeContextSuppressors = new AnonymousEntries<true>()
   readonly toolProviders = new AnonymousEntries<ToolProvider>()
   readonly variables: NamedEntries<VariableProvider>
 
   /**
-   * 创建一个 Prompt layer，并使用与其所有权 scope 对应的诊断。
-   * @param scope - scoped owner；全局注册时为 `undefined`。
+   * Create one prompt layer with diagnostics specific to its ownership scope.
+   * @param scope - the scoped owner, or `undefined` for global registrations.
    */
   constructor(scope: ScopeKey | undefined) {
-    this.sections = new NamedEntries(name => new Error(scope === undefined
-      ? `prompt section "${name}" is already registered (for a per-agent override, register through that agent's \`agent.ctx\` instead)`
-      : `prompt section "${name}" is already registered in this scope`))
     this.contexts = new NamedEntries(name => new Error(scope === undefined
       ? `prompt context "${name}" is already registered (for a per-agent override, register through that agent's \`agent.ctx\` instead)`
       : `prompt context "${name}" is already registered in this scope`))
@@ -331,9 +474,9 @@ class PromptLayer implements ScopeLayer {
       : `prompt variable "${name}" is already registered in this scope`))
   }
 
-  /** @returns 此 layer 是否不拥有任何 Prompt 注册。 */
+  /** @returns whether this layer owns no prompt registrations. */
   isEmpty(): boolean {
-    return this.sections.isEmpty()
+    return this.sections.size === 0
       && this.contexts.isEmpty()
       && this.runtimeContextSuppressors.isEmpty()
       && this.toolProviders.isEmpty()
@@ -341,14 +484,15 @@ class PromptLayer implements ScopeLayer {
   }
 }
 
-// 中文说明：每个模型 step 前组装 Prompt 输入的注册表服务。
 /** Registry service for the prompt inputs assembled before each model step. */
 export class SystemPrompt extends Service {
+  static inject = ['sessionProjections']
   static Config: z<Config> = z.object({
     includeHarnessIdentity: z.boolean().default(true),
     includeRuntimeContext: z.boolean().default(true),
-    persona: z.string().default(''),
-    // 保留缺省状态，因为显式空顺序不含 rest 标记。
+    personaPrefix: z.string().default(''),
+    personaSuffix: z.string().default(''),
+    // Preserve omission because an explicit empty order lacks the rest marker.
     toolOrder: z.array(z.string()).default(undefined as unknown as string[]),
   })
 
@@ -357,54 +501,88 @@ export class SystemPrompt extends Service {
     () => { this.ctx.emit('system-prompt/change') },
   )
   private readonly toolOrder: string[] | undefined
+  /** Orders disposals without retaining dead registrations in the shared registry. */
+  private readonly retirementOrder = { next: 0 }
+  /** Visible owners captured per Session, including disposed definitions awaiting admission. */
+  private readonly sessionSources = new WeakMap<Session, Map<string, SectionRegistration[]>>()
+  /** Initialized before dependent plugins activate. */
+  private admission!: ProjectionHandle<SectionAdmissions>
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'systemPrompt')
     this.toolOrder = validateToolOrder(config.toolOrder)
-    // 让 Harness 拥有的开场文本不依赖所选 loop 插件。
+    // Keep harness-owned openers independent of the selected loop plugin.
     if (config.includeHarnessIdentity ?? true) {
-      // 该英文身份文本位于默认系统提示词开头，每次模型请求都会消费它。
-      // 它是已记录的模型可见稳定文本；翻译会改变默认行为、token 与 KV Cache 前缀，
-      // 因此中文说明放在源码和包 README 中，运行时原文保持不变。中文译文：
-      // “你是由 DeepSeek Harness 驱动的 AI Agent。”
       this.section({
         name: 'harness:identity',
-        order: -100,
+        order: this.getSectionOrder('HARNESS_IDENTITY'),
         text: 'You are an AI agent powered by DeepSeek Harness.',
       })
     }
     this.section({
-      name: PERSONA_SECTION,
-      order: PERSONA_ORDER,
-      // fallback 只用于收窄可选输入类型；schema 已提供默认值。persona 是部署方动态文本，
-      // 没有可在源码中固定翻译的英文原文。
-      text: config.persona ?? '',
+      name: PERSONA_PREFIX_SECTION,
+      order: this.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+      // The fallback narrows the optional input type; the schema already defaults it.
+      text: config.personaPrefix ?? '',
+    })
+    this.section({
+      name: PERSONA_SUFFIX_SECTION,
+      order: this.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX'),
+      text: config.personaSuffix ?? '',
     })
     if (!(config.includeRuntimeContext ?? true)) this.suppressRuntimeContext()
   }
 
-  // 中文说明：在调用 scope 注册有序 Prompt 段；scoped 段遮蔽同名全局段，重复名称或
-  // 非有限 order 会抛错，注册与释放均发出 change 事件。
+  protected async [Service.init](): Promise<void> {
+    this.admission = await this.ctx.sessionProjections.register(sectionAdmissionsDefinition)
+  }
+
   /**
-   * Register an ordered prompt section in the calling context's scope. A scoped
-   * section shadows a global section with the same name; duplicates within one
-   * layer and non-finite orders throw. Registration and disposal emit
-   * `system-prompt/change`.
-   * @param section - the section to register.
-   * @returns the exact Cordis effect disposer.
+   * Register a section; the nearest scope wins, then the latest registration
+   * within that scope. Disposal reveals the next live definition. Retirement
+   * is admitted only after no registration remains in the visible scope chain.
+   * @param section - definition, canonical order and optional transition notices.
+   * @returns the exact Cordis disposer; retirement is observed at later assembly.
    */
   section(section: PromptSection): () => void {
     if (!Number.isFinite(section.order)) {
       throw new TypeError(`prompt section "${section.name}" order must be a finite number`)
     }
-    return this.layers.effect(
-      this.ctx,
-      layer => layer.sections.insert(section.name, section),
-      { label: 'systemPrompt.section()' },
-    )
+    if (section.retirement?.trim().length === 0) {
+      throw new TypeError(`retirement for prompt section "${section.name}" requires nonempty literal text`)
+    }
+    const registration: SectionRegistration = { definition: section }
+    const retirementOrder = this.retirementOrder
+    return this.layers.effect(this.ctx, (layer) => {
+      const registrations = layer.sections.get(section.name) ?? []
+      layer.sections.set(section.name, registrations)
+      registrations.push(registration)
+      return () => {
+        registration.disposedAt = retirementOrder.next++
+        registrations.splice(registrations.indexOf(registration), 1)
+        if (registrations.length === 0) layer.sections.delete(section.name)
+      }
+    }, { label: 'systemPrompt.section()' })
   }
 
-  // 中文说明：在调用 scope 注册有序动态上下文；scoped 条目遮蔽同名全局条目。
+  /**
+   * Resolve the centrally owned placement of a repository prompt section.
+   * @param name - stable section placement name.
+   * @returns the section's numeric sort order.
+   */
+  getSectionOrder(name: PromptSectionOrderName): number {
+    return SECTION_ORDERS[name]
+  }
+
+  /**
+   * Resolve the centrally owned placement of a repository runtime context.
+   * @param name - stable context placement name.
+   * @returns the context's numeric sort order.
+   */
+  getContextOrder(name: PromptContextOrderName): number {
+    return CONTEXT_ORDERS[name]
+  }
+
   /**
    * Register ordered dynamic context in the calling context's scope. Scoped
    * entries shadow global entries with the same name.
@@ -422,10 +600,8 @@ export class SystemPrompt extends Service {
     )
   }
 
-  // 中文说明：抑制当前 scope 的全部动态运行时上下文，但不改变事实拥有方或强制方；
-  // 多个 suppressor 可独立释放。
   /**
-   * Suppress every dynamic runtime-context contribution in the calling
+   * Suppress optional dynamic runtime-context contributions in the calling
    * context's scope without changing the services that own or enforce those
    * facts. Multiple suppressors remain independently disposable.
    * @returns the exact Cordis effect disposer.
@@ -438,8 +614,6 @@ export class SystemPrompt extends Service {
     )
   }
 
-  // 中文说明：在调用 scope 注册 Tool schema Provider；全局和匹配的 scoped Provider 都会
-  // 贡献，返回保留名称 TOOL_ORDER_REST 会导致 assembly 失败。
   /**
    * Register a tool-schema provider in the calling context's scope. Global and
    * matching scoped providers both contribute; returning the reserved
@@ -455,8 +629,6 @@ export class SystemPrompt extends Service {
     )
   }
 
-  // 中文说明：在调用 scope 注册 Prompt 变量；scoped 值遮蔽全局值，无效或重复名称抛错；
-  // Provider 可返回 undefined，但引用该值的段随后会渲染失败。
   /**
    * Register a prompt variable in the calling context's scope. Scoped values
    * shadow globals; invalid or duplicate names throw. A provider may return
@@ -476,94 +648,219 @@ export class SystemPrompt extends Service {
     )
   }
 
-  // 中文说明：组装全局与 scoped Provider、分离 Tool 参数并排序，再执行 waterfall；
-  // scoped 段和变量遮蔽全局值，complete 段最终恢复为唯一 Prompt 段。
+  /**
+   * Refresh accepted registered runtime facts for request admission. Contexts
+   * added only by the assembly waterfall retain their accepted values. Current
+   * suppression removes optional contexts, and missing required registrations
+   * are restored in registry order. Sections, tools, and interpolation variables
+   * retain the accepted assembly; their providers and waterfall do not rerun.
+   * @param assembly - accepted assembly for this scope and step.
+   * @param context - the same scope and current plugin-defined assembly fields.
+   * @returns the accepted assembly with current runtime-context provider text.
+   */
+  refreshContext(assembly: PromptAssembly, context: AssembleContext = {}): PromptAssembly {
+    const providers = this.layers.merge(context.scope, layer => layer.contexts)
+    const suppressed = !this.layers.global.runtimeContextSuppressors.isEmpty()
+      || this.layers.chainLayers(context.scope).some(layer => !layer.runtimeContextSuppressors.isEmpty())
+    const required = new Map([...providers].filter(([, entry]) => entry.required === true))
+    const contexts: AssembledContext[] = []
+    for (const accepted of assembly.contexts) {
+      const provider = providers.get(accepted.name)
+      required.delete(accepted.name)
+      if (suppressed && provider?.required !== true) continue
+      contexts.push(provider === undefined ? accepted : resolveContext(provider, context))
+    }
+    for (const provider of required.values()) {
+      const index = contexts.findIndex((entry) => {
+        const next = providers.get(entry.name)
+        return next !== undefined && next.order > provider.order
+      })
+      contexts.splice(index < 0 ? contexts.length : index, 0, resolveContext(provider, context))
+    }
+    return { ...assembly, contexts }
+  }
+
   /**
    * Assemble global and scoped providers, detach tool parameters, apply
-   * canonical ordering, then run the assembly waterfall. Scoped sections and
-   * variables shadow globals. The returned waterfall value is authoritative
-   * except that an effective complete section is restored afterwards as the
-   * sole prompt section.
-   * @param context - the optional scope and plugin-defined assembly fields.
-   * @returns the post-waterfall assembly with any complete prompt enforced.
+   * canonical ordering, then run the presentation waterfall. Scoped variables
+   * shadow globals; section IDs have one effective owner. The waterfall's text is authoritative except
+   * that an effective complete section is restored afterwards as the sole
+   * prompt section; tool declarations stay provider-owned. Section text and
+   * lifecycle are fixed here; `systemUpdates()` compares them with committed state later.
+   * @param context - the optional scope, model step, and plugin-defined assembly fields.
+   * @returns the post-waterfall presentation and the system updates for the supplied Session.
    */
-  // 让配置失败继续位于已声明的异步错误路径上。
   async assemble(context: AssembleContext = {}): Promise<PromptAssembly> {
     const scope = context.scope
+
+    // Committed names and provider values are captured before the waterfall can yield.
+    const session = context.session
+    const committed = session === undefined ? undefined : this.admission.stateOf(session)
+    const retained = context.session === undefined
+      ? new Map<string, SectionRegistration[]>()
+      : this.sessionSources.get(context.session) ?? new Map<string, SectionRegistration[]>()
+    if (context.session !== undefined) this.sessionSources.set(context.session, retained)
+
+    // Outer scopes are visited first; later registrations replace the effective definition.
     const scopeLayers = this.layers.chainLayers(scope)
-    const runtimeContextSuppressed = !this.layers.global.runtimeContextSuppressors.isEmpty()
-      || scopeLayers.some(layer => !layer.runtimeContextSuppressors.isEmpty())
-    // scoped 变量遮蔽全局变量。
-    const variables: Record<string, string | undefined> = {}
-    for (const [name, provider] of this.layers.global.variables.entries()) {
-      variables[name] = provider(context)
+    const visibleLayers = [this.layers.global, ...scopeLayers]
+    const sectionByName = new Map<string, PromptSection & { retire?: true }>()
+    const visibleRegistrations = new Map<string, SectionRegistration[]>()
+    for (const layer of visibleLayers) {
+      for (const [name, registrations] of layer.sections) {
+        const inherited = visibleRegistrations.get(name) ?? []
+        visibleRegistrations.set(name, inherited.concat(registrations))
+        for (const registration of registrations) sectionByName.set(name, registration.definition)
+      }
     }
-    // scope 链变量从最远端开始处理，使最近的 scope 最终取得同名变量。
-    for (const layer of scopeLayers) {
+    for (const [name, registrations] of visibleRegistrations) {
+      retained.set(name, registrations)
+    }
+
+    const admittedNames = new Set(committed?.sections.map(section => section.name))
+    for (const [name, registrations] of retained) {
+      let retiredDefinition: PromptSection | undefined
+      let lastDisposal = -1
+      for (const registration of registrations) {
+        const disposedAt = registration.disposedAt
+        if (disposedAt === undefined) {
+          // Any live owner keeps the logical source active, regardless of other disposals.
+          retiredDefinition = undefined
+          break
+        }
+        if (disposedAt > lastDisposal) {
+          retiredDefinition = registration.definition
+          lastDisposal = disposedAt
+        }
+      }
+      if (retiredDefinition === undefined) continue
+      if (!admittedNames.has(name)) {
+        retained.delete(name)
+        continue
+      }
+      sectionByName.set(name, {
+        name,
+        order: retiredDefinition.order,
+        text: retiredDefinition.retirement ?? `The earlier instructions from ${name} no longer apply.`,
+        interpolate: false,
+        retire: true,
+      })
+    }
+
+    const runtimeContextSuppressed = visibleLayers.some(layer => !layer.runtimeContextSuppressors.isEmpty())
+    const variables: Record<string, string | undefined> = {}
+    for (const layer of visibleLayers) {
       for (const [name, provider] of layer.variables.entries()) {
         variables[name] = provider(context)
       }
     }
-    // 在稳定 order 排序前让 scoped 段遮蔽全局段。
-    const sectionByName = this.layers.merge(scope, layer => layer.sections)
     const contextByName = this.layers.merge(scope, layer => layer.contexts)
-    // 收集可见 schema 时，使用限制前名称校验顺序。
-    const providers = [
-      ...this.layers.global.toolProviders.values(),
-      ...scopeLayers.flatMap(layer => [...layer.toolProviders.values()]),
-    ]
+
+    // Keep all declared names for order validation, including tools restricted from this step.
+    const providers = visibleLayers.flatMap(layer => [...layer.toolProviders.values()])
     const collected: ToolSchema[] = []
     const knownNames = new Set<string>()
     for (const provider of providers) {
       const result = provider(context)
-      const schemas = result.schemas.map(({ name, description, parameters }): ToolSchema => ({
+      const schemas = result.schemas.map(({ name, description, parameters, deferLoading }): ToolSchema => ({
         name,
         description,
         parameters: structuredClone(parameters),
+        ...deferLoading === true ? { deferLoading } : {},
       }))
-      const acceptedKnownNames = result.knownNames ?? schemas.map(tool => tool.name)
       collected.push(...schemas)
+      const acceptedKnownNames = result.knownNames ?? schemas.map(tool => tool.name)
       for (const name of acceptedKnownNames) knownNames.add(name)
     }
-    const sectionDefinitions = [...sectionByName.values()].sort((a, b) => a.order - b.order)
+
+    const sectionDefinitions = [...sectionByName.values()].sort(comparePromptSections)
     const completeSections = sectionDefinitions.filter(section => section.complete === true)
     if (completeSections.length > 1) {
       throw new Error(`multiple complete prompt sections are active: ${completeSections.map(section => JSON.stringify(section.name)).join(', ')}`)
     }
+    const sections: AssembledSection[] = []
     let completeSection: AssembledSection | undefined
-    const sections = sectionDefinitions
-      .map((section) => {
-        const assembled = {
-          name: section.name,
-          text: typeof section.text === 'function' ? section.text(context) : section.text,
-        }
-        if (section.complete === true) completeSection = { ...assembled }
-        return assembled
-      })
-    const assembly: PromptAssembly = {
-      sections,
-      contexts: runtimeContextSuppressed
-        ? []
-        : [...contextByName.values()]
-          .sort((a, b) => a.order - b.order)
-          .map(entry => ({
-            name: entry.name,
-            text: typeof entry.text === 'function' ? entry.text(context) : entry.text,
-          })),
-      tools: orderTools(collected, this.toolOrder, knownNames),
-      variables,
+    for (const section of sectionDefinitions) {
+      const text = typeof section.text === 'function' ? section.text(context) : section.text
+      const assembled: AssembledSection = { name: section.name, order: section.order, text }
+      if (section.interpolate !== undefined) assembled.interpolate = section.interpolate
+      if (section.replacement !== undefined) assembled.replacement = section.replacement
+      if (section.retire !== undefined) assembled.retire = section.retire
+      if (section.complete !== undefined) assembled.complete = section.complete
+      if (section.complete === true) completeSection = { ...assembled }
+      sections.push(assembled)
     }
+    const tools = orderTools(collected, this.toolOrder, knownNames)
+    const contexts = [...contextByName.values()]
+      .filter(entry => !runtimeContextSuppressed || entry.required === true)
+      .sort((a, b) => a.order - b.order)
+      .map(entry => resolveContext(entry, context))
+    const assembly: PromptPresentation = { sections, contexts, variables }
     const transformed = await this.ctx.waterfall(
       scopeTarget(this, scope), 'system-prompt/assemble', assembly, context,
       () => Promise.resolve(assembly),
     )
-    if (completeSection === undefined && !runtimeContextSuppressed) return transformed
-    return {
+
+    const presentation: PromptPresentation = {
       ...transformed,
-      sections: completeSection === undefined ? transformed.sections : [completeSection],
-      contexts: runtimeContextSuppressed ? [] : transformed.contexts,
+      sections: [...transformed.sections].sort(comparePromptSections),
     }
+    if (completeSection !== undefined) {
+      // A registered complete prompt cannot be altered or supplemented by middleware.
+      presentation.sections = [completeSection]
+    }
+    if (runtimeContextSuppressed) {
+      const requiredNames = new Set([...contextByName.values()].filter(entry => entry.required === true).map(entry => entry.name))
+      presentation.contexts = transformed.contexts.filter(entry => requiredNames.has(entry.name))
+    }
+
+    if (session === undefined) {
+      return { ...presentation, tools, systemUpdates: () => [] }
+    }
+    const renderedSections = presentation.sections.map((section): RenderedSection => {
+      const text = section.interpolate === false ? section.text : interpolate(section, presentation.variables, 'section')
+      if (section.retire) {
+        return { kind: 'retired', name: section.name, order: section.order, notice: text.trim(), complete: section.complete === true }
+      }
+      return {
+        kind: 'active', name: section.name, order: section.order, text: text.trim(),
+        replacement: section.replacement?.trim(), complete: section.complete === true,
+      }
+    })
+    assertDistinctSections(renderedSections)
+    return { ...presentation, tools, systemUpdates: retry => this.systemUpdates(session, renderedSections, retry) }
   }
+
+  /** Writes that bring a Session's committed sections to one assembly's captured sections. */
+  private systemUpdates(session: Session, sections: readonly RenderedSection[], retry: boolean): SystemUpdate[] {
+    const state = this.admission.stateOf(session)
+    // System changes that another writer logs between attempts wait for the next assembly.
+    if (retry && !state.needsRebuild) return []
+    const admission = assembleSystemAdmission(state, sections)
+    if (admission.kind === 'append') {
+      // The first commitment reserves a system head even without instructions.
+      const messages = admission.messages.length === 0 && session.surface.nodes.length === 0
+        ? [createMessage({ role: 'system', content: [], source: { kind: 'system-prompt', sections: [] } })]
+        : admission.messages
+      return messages.map(message => ({ message, intent: { surfaceOp: 'append' } }))
+    }
+
+    const [head, ...additions] = session.surface.systemNodes
+    const updates: SystemUpdate[] = []
+    for (const { seq, isEmpty } of additions) {
+      if (isEmpty) continue
+      const message = createMessage({
+        role: 'system', content: [], source: { kind: 'system-prompt', sections: [] },
+      })
+      updates.push({ message, intent: { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] } })
+    }
+    // A head reset completes recovery; write it last so interrupted cleanup stays pending.
+    updates.push({ message: admission.message, intent: head === undefined
+      ? { surfaceOp: 'append' }
+      : { surfaceOp: { op: 'replace', startSeq: head.seq, endSeq: head.seq }, sourceEventSeqs: [head.seq] } })
+    return updates
+  }
+
 }
 
 export default SystemPrompt

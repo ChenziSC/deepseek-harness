@@ -9,16 +9,16 @@
   ],
   "references": [
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../../vendor/cordis"
     },
     {
       "path": "../ui-slots"
     },
     {
-      "path": "../runtime"
+      "path": "../ui-renderer"
     },
     {
-      "path": "../ui-workspace"
+      "path": "../ui-workspace/tsconfig.client.json"
     }
   ]
 }

@@ -1,32 +1,44 @@
-/**
- * 平台单例模块表。shell 只会把这些实体共享到冻结模块表；通过 fetch 获得的
- * bundle 使用 loader 的 require，严格针对这组实体解析 externals。键来自平台
- * 常量模块（{@link ./platform.ts}，同时也是 tsdown 客户端 externals 的唯一
- * 真源）；值保持为 shell 静态导入，确保所有 bundle 看到同一个实例。
- */
+/** Initial module manifests; owned Client libraries are compiled before shell assembly. */
 import * as React from 'react'
 import * as ReactJsxRuntime from 'react/jsx-runtime'
 import * as ReactDom from 'react-dom'
 import * as ReactDomClient from 'react-dom/client'
 import * as Cordis from '@deepseek-ai/cordis'
-import * as UiSlots from '@deepseek-ai/dsh-client-ui-slots'
-import * as UiPrimitives from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PlatformModule } from './platform.ts'
+import * as Zod from 'zod'
+import * as ReactVirtual from '@tanstack/react-virtual'
+import * as ClientStore from '@deepseek-ai/dsh-client-store'
+import type { DshClientModuleManifest } from '@deepseek-ai/dsh-package-manifest'
+import { STATIC_MODULE_MANIFEST_EXPORT, type PlatformModule } from './platform.ts'
+
+/** Read the manifest a `staticLinked` library exports beside its ordinary exports. */
+function compiledModule(id: string, namespace: object): DshClientModuleManifest {
+  const manifest: unknown = Reflect.get(namespace, STATIC_MODULE_MANIFEST_EXPORT)
+  if (typeof manifest !== 'object' || manifest === null
+    || !('id' in manifest) || manifest.id !== id
+    || !('factory' in manifest) || typeof manifest.factory !== 'function'
+    || ('meta' in manifest && manifest.meta !== undefined && typeof manifest.meta !== 'function')) {
+    throw new Error(`web boot: ${id} must be built with staticLinked before shell assembly`)
+  }
+  return manifest as DshClientModuleManifest
+}
+
+function platform(id: string, exports: Record<string, unknown>): DshClientModuleManifest {
+  return { id, factory: () => exports }
+}
 
 /**
- * 创建启动时交给模块 loader 的静态表。
- * @returns 模块说明符到导出实体的映射；每个平台模块对应一项。
+ * Supply shared third-party identities and package-generated manifests through one protocol.
+ * @returns Initial module registrations; JavaScript and metadata factories are not evaluated here.
  */
-export function getStaticModules(): Record<string, unknown> {
-  // satisfies 固定了投影约定：如果 PLATFORM_MODULES 新增模块但这里没有对应
-  // 静态导入（或反之），编译会直接失败，而不会拖到运行时才出现 require 缺失。
-  return {
-    'react': React,
-    'react/jsx-runtime': ReactJsxRuntime,
-    'react-dom': ReactDom,
-    'react-dom/client': ReactDomClient,
-    '@deepseek-ai/cordis': Cordis,
-    '@deepseek-ai/dsh-client-ui-slots': UiSlots,
-    '@deepseek-ai/dsh-client-ui-primitives': UiPrimitives,
-  } satisfies Record<PlatformModule, unknown>
+export function getStaticModules(): readonly DshClientModuleManifest[] {
+  return Object.values({
+    'react': platform('react', React),
+    'react/jsx-runtime': platform('react/jsx-runtime', ReactJsxRuntime),
+    'react-dom': platform('react-dom', ReactDom),
+    'react-dom/client': platform('react-dom/client', ReactDomClient),
+    '@deepseek-ai/cordis': platform('@deepseek-ai/cordis', Cordis),
+    'zod': platform('zod', Zod),
+    '@tanstack/react-virtual': platform('@tanstack/react-virtual', ReactVirtual),
+    '@deepseek-ai/dsh-client-store': compiledModule('@deepseek-ai/dsh-client-store', ClientStore),
+  } satisfies Partial<Record<PlatformModule, DshClientModuleManifest>>)
 }

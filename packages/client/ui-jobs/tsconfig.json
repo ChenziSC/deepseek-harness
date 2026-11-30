@@ -12,22 +12,31 @@
       "path": "../../../vendor/cordis"
     },
     {
-      "path": "../locale"
+      "path": "../../api/job-controller/tsconfig.client.json"
     },
     {
-      "path": "../runtime"
+      "path": "../../api/session-controller/tsconfig.client.json"
     },
     {
-      "path": "../ui-conversation"
+      "path": "../locale/tsconfig.client.json"
+    },
+    {
+      "path": "../store"
     },
     {
       "path": "../ui-primitives"
     },
     {
-      "path": "../ui-slots"
+      "path": "../ui-renderer"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../ui-session"
+    },
+    {
+      "path": "../ui-session-panel"
+    },
+    {
+      "path": "../ui-slots"
     }
   ]
 }

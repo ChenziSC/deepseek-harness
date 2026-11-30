@@ -6,7 +6,7 @@
  * FIXME: settle the intended `@deepseek-ai/dsh-timeout-guard` rename before the
  * first tagged release — suggestion only, aligning the name with its `guard/`
  * home; decide at resolution time
- * ([regrouping Agent Note](../../../../.agents/notes/implemented/architecture/2026-07-29-package-regrouping.md)).
+ * ([regrouping Agent Note](../../../../.agents/notes/archived/architecture/2026-07-29-package-regrouping.md)).
  *
  * @module @deepseek-ai/dsh-tool-call-timeout-policy
  */
@@ -48,13 +48,13 @@ function toolTimeoutResult(timeoutMs: number): ToolExecutionResult {
 }
 
 /**
- * Register the timeout wrapper. It resolves the caller-visible tool definition,
- * temporarily replaces `exec.signal`, delegates, restores the upstream signal,
+ * Register the timeout wrapper. It reads the budget of the definition the call
+ * resolved, temporarily replaces `exec.signal`, delegates, restores the upstream signal,
  * and replaces the result only when this wrapper's own timer fired.
  */
 export function apply(ctx: Context): void {
   ctx.on('tools/execute', async (exec, next): Promise<ToolExecutionResult> => {
-    const timeoutMs = ctx.tools.get(exec.name, exec.agent)?.timeoutMs
+    const timeoutMs = exec.definition?.timeoutMs
     // A tool that declares no budget: no deadline, delegate unchanged.
     if (timeoutMs === undefined) return next()
 

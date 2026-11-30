@@ -1,30 +1,51 @@
-/** DeepSeek Files API 上传复用、失效和配额恢复。 @module dsh-llm-deepseek/file-store */
+/** DeepSeek Files API upload reuse, invalidation, and quota recovery. @module dsh-llm-deepseek/file-store */
 
+import { setTimeout as delay } from 'node:timers/promises'
+import { timeoutOf, type TimeoutReason } from '@deepseek-ai/dsh-timeout'
 import type { RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { DeepSeekFilesClient, isFilesQuotaError } from './files-api.ts'
+import { DeepSeekFilesClient, DeepSeekFilesError, isFilesQuotaError } from './files-api.ts'
 import type { DeepSeekFileId } from './file-id.ts'
+import { messagesApiRoot } from './messages-api.ts'
 import { deepSeekFileScope, DeepSeekUploadIndex } from './upload-index.ts'
+import { serializeAuthHeaders } from './auth-headers.ts'
 import type { DeepSeekUploadRecord } from './upload-index.ts'
 
-/** 即使通过 file ID 引用，DeepSeek chat 仍最多接受每张 32 MiB。 */
-export const MAX_CHAT_IMAGE_BYTES = 32 * 1024 * 1024
+import { MAX_IMAGE_BYTES } from './defaults.ts'
+export { MAX_IMAGE_BYTES } from './defaults.ts'
 const OWNED_FILE_PREFIX = 'dsh-'
+/** Per-image deadline whose expiry during upload starts Files backoff. */
+export const FILES_API_TIMEOUT = 'DEEPSEEK_FILES_API_TIMEOUT'
 
-/** 从插件配置解析得到的文件存储策略。 */
+interface UploadBackoff {
+  interval: bigint
+  reason: TimeoutReason
+  remaining: bigint
+}
+
+/** Resolved file-store policy from the plugin configuration. */
 export interface DeepSeekFilePolicy {
   expiresAfterSeconds: number
   refreshMarginSeconds: number
   quotaCleanupBatch: number
+  /** Maximum simultaneous file resolutions in one model request. */
+  uploadConcurrency: number
+  /** Per-image resolution deadline, including retry delays. */
+  uploadTimeoutMs: number
+  /** Additional attempts shared by rate-limit and quota recovery. */
+  uploadMaxRetries: number
+  /** Local delay after HTTP 429, in milliseconds. */
+  uploadRetryDelayMs: number
 }
 
-/** 文件操作所需的连接事实；每次解析捕获同一份端点与凭据快照。 */
+/** Connection facts needed by file operations. */
 export interface DeepSeekFileConnection {
   baseURL: string
-  apiKey: string
+  /** Provider-resolved authentication headers for this endpoint. */
+  headers: Readonly<Record<string, string>>
 }
 
-/** 一次 file ID 解析结果。 */
+/** Result of one file-id resolution. */
 export interface DeepSeekFileReference {
   record: DeepSeekUploadRecord
   uploaded: boolean
@@ -36,11 +57,23 @@ interface FileStoreOptions {
   fetch?: typeof fetch
 }
 
+/** Timeout decision shared by all cache misses in one model request on the same endpoint and credential. */
+export interface FileRequestBackoff {
+  /** Undefined before the first cache miss, null when uploads are admitted, or the timeout behind the skip. */
+  skippedAfter?: TimeoutReason | null
+}
+
 interface SharedUpload {
   controller: AbortController
   promise: Promise<DeepSeekFileReference>
   settled: boolean
   waiters: number
+  onUploadTimeout?: (reason: TimeoutReason) => void
+}
+
+/** The Files resource's parent URL identifies the upload namespace. */
+function fileScope(connection: DeepSeekFileConnection) {
+  return deepSeekFileScope(messagesApiRoot(connection.baseURL), serializeAuthHeaders(connection.headers))
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -76,6 +109,8 @@ function waitForUpload(operation: SharedUpload, signal: AbortSignal | undefined)
   return new Promise<DeepSeekFileReference>((resolve, reject) => {
     const abort = (): void => {
       const reason = abortReason(signal)
+      const timeout = timeoutOf(signal, FILES_API_TIMEOUT)
+      if (timeout) operation.onUploadTimeout?.(timeout)
       release(reason)
       reject(reason)
     }
@@ -107,18 +142,18 @@ function filename(version: RequestImageAttachment): string {
   return `${OWNED_FILE_PREFIX}${attachment}-${variant}.${extension(version.mediaType)}`
 }
 
-/**
- * DeepSeek 路由按用户命名空间持久复用 file ID。本类串起请求版本、本地索引与 Files API：
- * 先复用未接近过期的索引，否则上传；配额超限时只执行一次有界清理和重试。
- */
+/** User-scoped durable file-id reuse for the DeepSeek route. */
 export class DeepSeekFileStore {
   private readonly index: DeepSeekUploadIndex
   private readonly now: () => number
   private readonly fetchImpl: typeof fetch | undefined
+  private readonly backoffs = new Map<DeepSeekUploadRecord['scope'], UploadBackoff>()
   private readonly inflight = new Map<string, SharedUpload>()
+  /** Unclaimed slots from the preceding cleanup in each active Files namespace. */
+  private readonly quotaRecoveries = new Map<DeepSeekUploadRecord['scope'], Promise<number>>()
 
   /**
-   * @param options - 可测试的索引、时钟和传输依赖。
+   * @param options - testable index, clock, and transport boundaries.
    */
   constructor(options: FileStoreOptions = {}) {
     this.index = options.index ?? new DeepSeekUploadIndex()
@@ -129,28 +164,53 @@ export class DeepSeekFileStore {
   private client(connection: DeepSeekFileConnection): DeepSeekFilesClient {
     return new DeepSeekFilesClient({
       baseURL: connection.baseURL,
-      apiKey: connection.apiKey,
+      headers: connection.headers,
       ...this.fetchImpl === undefined ? {} : { fetch: this.fetchImpl },
     })
   }
 
   /**
-   * 解析或上传一个确定性请求图片。并发调用共享一次上传，但每个调用者独立等待和取消；
-   * 只有最后一个等待者取消时才中止共享传输。
-   * @param version - 确定性模型请求字节和完整转换身份。
-   * @param connection - 端点与 API key 快照。
-   * @param policy - 过期和配额恢复策略。
-   * @param signal - 本次等待的取消信号；无等待者后停止共享传输。
-   * @returns 可复用的 file ID，以及本次是否发布了新上传。
+   * Resolve or upload one deterministic request image. Concurrent calls share one upload while retaining independent waits.
+   * @param version - deterministic model-request bytes and complete transformation identity.
+   * @param connection - endpoint and API-key snapshot.
+   * @param policy - expiry and quota-recovery policy.
+   * @param signal - cancellation of this wait; shared transport stops when no waiter remains.
+   * @param request - timeout backoff decision shared by images in the same request; standalone calls count independently.
+   * @returns a reusable file id and whether this call published a new upload.
+   * @throws During backoff the first cache miss consumes one skip for the request. Skipped uploads reject with FILES_API_SKIPPED.
    */
-  ensureUploaded(
+  async ensureUploaded(
     version: RequestImageAttachment,
     connection: DeepSeekFileConnection,
     policy: DeepSeekFilePolicy,
     signal?: AbortSignal,
+    request: FileRequestBackoff = {},
   ): Promise<DeepSeekFileReference> {
     signal?.throwIfAborted()
-    const scope = deepSeekFileScope(connection.baseURL, connection.apiKey)
+    if (version.bytes > MAX_IMAGE_BYTES) {
+      throw new LlmError('DeepSeek image exceeds the 32 MiB per-image limit.', 'INVALID_REQUEST')
+    }
+    const scope = fileScope(connection)
+    const marginMs = policy.refreshMarginSeconds * 1_000
+    const startedAt = this.now()
+    const cached = await this.index.get(scope, version.variantId, startedAt, marginMs, signal)
+      .catch((error: unknown) => { throw uploadFailure(error) })
+    signal?.throwIfAborted()
+    if (cached) return { record: cached, uploaded: false }
+    if (request.skippedAfter === undefined) {
+      const backoff = this.backoffs.get(scope)
+      if (backoff && backoff.remaining > 0n) {
+        backoff.remaining--
+        request.skippedAfter = backoff.reason
+      } else {
+        request.skippedAfter = null
+      }
+    }
+    if (request.skippedAfter) {
+      throw LlmError.fromFailure({
+        message: 'DeepSeek Files API upload skipped after a timeout.', code: 'FILES_API_SKIPPED',
+      }, { cause: request.skippedAfter })
+    }
     const key = `${scope}\0${version.variantId}`
     let active = this.inflight.get(key)
     if (active?.controller.signal.aborted) {
@@ -165,7 +225,7 @@ export class DeepSeekFileStore {
       waiters: 0,
       promise: undefined as never,
     }
-    shared.promise = this.ensureUploadedOnce(version, connection, policy, controller.signal).then((value) => {
+    shared.promise = this.uploadOnce(version, connection, policy, scope, shared, startedAt + policy.uploadTimeoutMs).then((value) => {
       shared.settled = true
       return value
     }, (error: unknown) => {
@@ -179,33 +239,39 @@ export class DeepSeekFileStore {
     return waitForUpload(shared, signal)
   }
 
-  private async ensureUploadedOnce(
+  private async uploadOnce(
     version: RequestImageAttachment,
     connection: DeepSeekFileConnection,
     policy: DeepSeekFilePolicy,
-    signal: AbortSignal,
+    scope: DeepSeekUploadRecord['scope'],
+    shared: SharedUpload,
+    retryUntil: number,
   ): Promise<DeepSeekFileReference> {
-    if (version.bytes > MAX_CHAT_IMAGE_BYTES) {
-      throw new LlmError('DeepSeek chat image exceeds the 32 MiB per-image limit.', 'INVALID_REQUEST')
-    }
-    const scope = deepSeekFileScope(connection.baseURL, connection.apiKey)
-    const now = this.now()
+    const signal = shared.controller.signal
     const marginMs = policy.refreshMarginSeconds * 1_000
-    const cached = await this.index.get(scope, version.variantId, now, marginMs)
-    if (cached !== undefined) return { record: cached, uploaded: false }
 
     const client = this.client(connection)
     const upload = async (): Promise<DeepSeekUploadRecord> => {
+      signal.throwIfAborted()
+      const previous = this.backoffs.get(scope)
+      // Count overlapping uploads from one failure interval once, even if an aborted transport never settles.
+      shared.onUploadTimeout = (reason) => {
+        const current = this.backoffs.get(scope)
+        if (current && current !== previous) return
+        const interval = current ? current.interval * 2n : 1n
+        this.backoffs.set(scope, { interval, remaining: interval, reason })
+      }
       const remote = await client.upload({
         data: version.data,
         mediaType: version.mediaType,
         filename: filename(version),
         expiresAfterSeconds: policy.expiresAfterSeconds,
         signal,
-      })
+      }).finally(() => { delete shared.onUploadTimeout })
       if (remote.bytes !== version.data.byteLength) {
         throw new LlmError('DeepSeek Files API upload response does not match the submitted image.', 'INVALID_RESPONSE')
       }
+      if (!signal.aborted) this.backoffs.delete(scope)
       return {
         scope,
         attachmentId: version.attachment.attachmentId,
@@ -218,50 +284,76 @@ export class DeepSeekFileStore {
     }
 
     let candidate: DeepSeekUploadRecord
-    try {
-      candidate = await upload()
-    } catch (error: unknown) {
-      if (!isFilesQuotaError(error)) throw error
-      const deleted = await this.reclaimOldestOwned(connection, policy.quotaCleanupBatch, signal)
-      if (deleted === 0) throw error
-      candidate = await upload()
+    let reclaimed = false
+    for (let attempt = 0; ; attempt++) {
+      try {
+        candidate = await upload()
+        break
+      } catch (error) {
+        if (attempt >= policy.uploadMaxRetries) throw error
+        if (isFilesQuotaError(error)) {
+          if (reclaimed || !await this.reserveQuotaSlot(scope, connection, policy.quotaCleanupBatch, signal)) throw error
+          reclaimed = true
+        } else {
+          if (!(error instanceof DeepSeekFilesError) || error.code !== 'RATE_LIMIT') throw error
+          const wait = Math.max(error.failure.providerRetryAfterMs ?? 0, policy.uploadRetryDelayMs)
+          if (wait >= retryUntil - this.now()) throw error
+          await delay(wait, undefined, { signal })
+        }
+      }
     }
     const committed = await this.index.commit(candidate, this.now(), marginMs)
     if (!committed.accepted) {
       try {
         await client.delete(candidate.fileId, signal)
-      } catch {
-        // 胜出的映射已持久化；重复文件清理失败只影响配额，后续配额恢复会再次处理。
+      } catch (_duplicateDeleteFailed) {
+        // The winning mapping is durable. A failed duplicate cleanup affects quota only and is retried by recovery.
       }
     }
     return { record: committed.record, uploaded: committed.accepted }
   }
 
-  /**
-   * chat 端点拒绝远程 ID 后，使精确的本地映射失效，不删除并发安装的后继代。
-   * @param version - 远程代次失败的请求图片版本。
-   * @param fileId - 被拒绝的精确 file ID。
-   * @param connection - 端点与 API key 快照。
-   */
-  async invalidate(
-    version: RequestImageAttachment,
-    fileId: DeepSeekFileId,
-    connection: DeepSeekFileConnection,
-  ): Promise<void> {
-    await this.index.remove(
-      deepSeekFileScope(connection.baseURL, connection.apiKey),
-      version.variantId,
-      fileId,
-    )
+  /** Overlapping quota failures claim distinct deleted slots, listing again only when the batch runs out. */
+  private async reserveQuotaSlot(scope: DeepSeekUploadRecord['scope'], connection: DeepSeekFileConnection, count: number, signal: AbortSignal) {
+    const previous = this.quotaRecoveries.get(scope)
+    const next = Promise.withResolvers<number>()
+    this.quotaRecoveries.set(scope, next.promise)
+    let available = 0
+    try {
+      available = previous === undefined ? 0 : await previous
+      signal.throwIfAborted()
+      if (available > 0) {
+        available--
+        return true
+      }
+      const deleted = await this.reclaimOldestOwned(connection, count, signal)
+      available = Math.max(0, deleted - 1)
+      return deleted > 0
+    } finally {
+      next.resolve(available)
+      if (this.quotaRecoveries.get(scope) === next.promise) this.quotaRecoveries.delete(scope)
+    }
   }
 
   /**
-   * 删除某个附件已索引的远程文件，并移除本地映射。
-   * @param version - 要释放的精确请求图片版本。
-   * @param connection - 端点与 API key 快照。
-   * @param policy - 用于定位可复用映射的过期策略。
-   * @param signal - 请求取消信号。
-   * @returns 是否存在并删除了已索引文件。
+   * Invalidate exact local mappings in one index update after a model request rejects their remote ids.
+   * @param generations - request-image variants with the exact file id the request used for each.
+   * @param connection - endpoint and API-key snapshot.
+   */
+  async invalidate(
+    generations: readonly Pick<DeepSeekUploadRecord, 'variantId' | 'fileId'>[],
+    connection: DeepSeekFileConnection,
+  ): Promise<void> {
+    await this.index.remove(fileScope(connection), generations)
+  }
+
+  /**
+   * Delete the indexed remote file for one attachment and remove its local mapping.
+   * @param version - exact request-image version to release.
+   * @param connection - endpoint and API-key snapshot.
+   * @param policy - expiry policy used to locate a reusable mapping.
+   * @param signal - request cancellation.
+   * @returns whether an indexed file existed and was deleted.
    */
   async release(
     version: RequestImageAttachment,
@@ -269,7 +361,7 @@ export class DeepSeekFileStore {
     policy: DeepSeekFilePolicy,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    const scope = deepSeekFileScope(connection.baseURL, connection.apiKey)
+    const scope = fileScope(connection)
     const record = await this.index.get(
       scope,
       version.variantId,
@@ -278,16 +370,16 @@ export class DeepSeekFileStore {
     )
     if (record === undefined) return false
     await this.client(connection).delete(record.fileId, signal)
-    await this.index.remove(scope, version.variantId, record.fileId)
+    await this.index.remove(scope, [{ variantId: version.variantId, fileId: record.fileId }])
     return true
   }
 
   /**
-   * 删除文件名可证明归 Harness 所有的最旧 Provider 文件。不会清理同一 API key 下其他客户端的文件。
-   * @param connection - 端点与 API key 快照。
-   * @param count - 最多删除的文件数正数。
-   * @param signal - 请求取消信号。
-   * @returns 成功删除的文件数。
+   * Delete the oldest provider files whose names identify harness ownership.
+   * @param connection - endpoint and API-key snapshot.
+   * @param count - positive maximum number of files to delete.
+   * @param signal - request cancellation.
+   * @returns number of successfully deleted files.
    */
   async reclaimOldestOwned(
     connection: DeepSeekFileConnection,
@@ -296,31 +388,32 @@ export class DeepSeekFileStore {
   ): Promise<number> {
     const client = this.client(connection)
     let after: DeepSeekFileId | undefined
-    const owned: DeepSeekFileId[] = []
-    while (owned.length < count) {
+    const owned: { id: DeepSeekFileId; createdAt: number }[] = []
+    while (true) {
       const page = await client.list({
         ...after === undefined ? {} : { after },
         limit: 1_000,
-        order: 'asc',
         ...signal === undefined ? {} : { signal },
       })
       for (const file of page.data) {
         if (!file.filename.startsWith(OWNED_FILE_PREFIX)) continue
-        owned.push(file.id)
-        if (owned.length === count) break
+        owned.push({ id: file.id, createdAt: file.createdAt })
       }
+      // The API offers no ascending-order query; retain the oldest candidates across every page.
+      owned.sort((left, right) => left.createdAt - right.createdAt)
+      owned.splice(count)
       if (!page.hasMore || page.lastId === undefined || page.lastId === after) break
       after = page.lastId
     }
-    for (const fileId of owned) await client.delete(fileId, signal)
+    for (const file of owned) await client.delete(file.id, signal)
     return owned.length
   }
 
   /**
-   * 删除当前 API key 命名空间中所有 Harness 所有的远程文件，并清空其本地索引。
-   * @param connection - 端点与 API key 快照。
-   * @param signal - 请求取消信号。
-   * @returns 已删除文件数。
+   * Delete every remote harness-owned file in the active API-key namespace and clear its index.
+   * @param connection - endpoint and API-key snapshot.
+   * @param signal - request cancellation.
+   * @returns number of deleted files.
    */
   async releaseAll(connection: DeepSeekFileConnection, signal?: AbortSignal): Promise<number> {
     let total = 0
@@ -329,7 +422,7 @@ export class DeepSeekFileStore {
       total += deleted
       if (deleted < 1_000) break
     }
-    await this.index.clear(deepSeekFileScope(connection.baseURL, connection.apiKey))
+    await this.index.clear(fileScope(connection))
     return total
   }
 }

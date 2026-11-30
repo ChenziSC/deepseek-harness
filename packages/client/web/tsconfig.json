@@ -9,6 +9,9 @@
   ],
   "references": [
     {
+      "path": "../store"
+    },
+    {
       "path": "../../../vendor/cordis"
     },
     {
@@ -17,17 +20,12 @@
     {
       "path": "../modules"
     },
-    {
-      "path": "../ui-slots"
-    },
-    {
-      "path": "../ui-primitives"
-    },
+    { "path": "../../util/package-manifest" },
     {
       "path": "../ui-renderer"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../host/webserver"
     }
   ],
   "exclude": [

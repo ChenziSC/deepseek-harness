@@ -1,21 +1,20 @@
-/** DeepSeek 附件到 file ID 的持久索引。 @module dsh-llm-deepseek/upload-index */
+/** Durable DeepSeek attachment-to-file-id index. @module dsh-llm-deepseek/upload-index */
 
 import { createHash } from 'node:crypto'
 import { readFile, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
-import { ImageVariantId } from '@deepseek-ai/dsh-attachment'
-import type { AttachmentId, ImageVariantId as ImageVariantIdType } from '@deepseek-ai/dsh-attachment'
-import { DeepSeekFileId, DeepSeekFileScope } from './file-id.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { AttachmentId, ImageVariantId as ImageVariantIdType } from '@deepseek-ai/dsh-attachment/types'
 import type { DeepSeekFileId as DeepSeekFileIdType, DeepSeekFileScope as DeepSeekFileScopeType } from './file-id.ts'
 
-/** 一条持久远程上传映射；Unix 时间使用毫秒。 */
+/** One durable remote upload mapping. Unix times are milliseconds. */
 export interface DeepSeekUploadRecord {
   scope: DeepSeekFileScopeType
-  /** 上传请求版本所源自的、与 Provider 无关的规范化附件。 */
+  /** Provider-independent normalized attachment from which the uploaded request version was derived. */
   attachmentId: AttachmentId
-  /** 完整请求转换身份，包含路由预算和编码器参数。 */
+  /** Complete request transformation identity, including route budgets and encoder parameters. */
   variantId: ImageVariantIdType
   fileId: DeepSeekFileIdType
   bytes: number
@@ -30,25 +29,25 @@ interface StoredIndex {
 
 class InvalidUploadIndexError extends Error {}
 
-/** 另一进程已发布可复用上传时的候选提交结果。 */
+/** Candidate commit outcome when another process already published a reusable upload. */
 export interface UploadIndexCommit {
   record: DeepSeekUploadRecord
   accepted: boolean
 }
 
 /**
- * 派生不泄露机密的稳定索引命名空间，不持久化或记录 API key。
- * @param baseURL - 规范化的 Provider 端点命名空间。
- * @param apiKey - 已解析的凭据，仅作为哈希输入。
- * @returns 品牌化 SHA-256 命名空间摘要。
+ * Derive a non-secret stable index namespace without persisting or logging authentication headers.
+ * @param baseURL - normalized provider endpoint namespace.
+ * @param credentials - serialized authentication headers used only as hash input.
+ * @returns branded SHA-256 namespace digest.
  */
-export function deepSeekFileScope(baseURL: string, apiKey: string): DeepSeekFileScopeType {
+export function deepSeekFileScope(baseURL: string, credentials: string): DeepSeekFileScopeType {
   const digest = createHash('sha256')
     .update(baseURL.replace(/\/+$/u, ''))
     .update('\0')
-    .update(apiKey)
+    .update(credentials)
     .digest('hex')
-  return DeepSeekFileScope(digest)
+  return brandString<DeepSeekFileScopeType>(digest)
 }
 
 function absent(error: unknown): boolean {
@@ -70,10 +69,10 @@ function parseRecord(value: unknown): DeepSeekUploadRecord {
     throw new InvalidUploadIndexError('llm-deepseek: upload index contains an invalid record')
   }
   return {
-    scope: DeepSeekFileScope(record.scope),
+    scope: brandString<DeepSeekFileScopeType>(record.scope),
     attachmentId: record.attachmentId as AttachmentId,
-    variantId: ImageVariantId(record.variantId),
-    fileId: DeepSeekFileId(record.fileId),
+    variantId: brandString<ImageVariantIdType>(record.variantId),
+    fileId: brandString<DeepSeekFileIdType>(record.fileId),
     bytes: record.bytes as number,
     createdAt: record.createdAt as number,
     expiresAt: record.expiresAt as number,
@@ -108,24 +107,21 @@ function reusable(record: DeepSeekUploadRecord, now: number, refreshMarginMs: nu
   return record.expiresAt - now > refreshMarginMs
 }
 
-/**
- * 同一 DSH home 中所有 DeepSeek session 共享的原子本地索引。跨进程写入通过文件锁串行化，
- * 因此并发上传完成后只有一条未接近过期的映射成为胜者。
- */
+/** Atomic local index shared by every DeepSeek session in this DSH home. */
 export class DeepSeekUploadIndex {
-  /** 所有者私有的绝对 JSON 索引路径。 */
+  /** Absolute owner-private JSON index path. */
   readonly path: string
 
   /**
-   * @param path - 显式测试路径；省略时使用 `DSH_HOME/llm-deepseek/files-v3.json`。
+   * @param path - explicit test path; omission uses `DSH_HOME/llm-deepseek/files-v3.json`.
    */
   constructor(path = join(resolveDshHome(), 'llm-deepseek', 'files-v3.json')) {
     this.path = path
   }
 
-  private async load(): Promise<StoredIndex> {
+  private async load(signal?: AbortSignal): Promise<StoredIndex> {
     try {
-      return parseIndex(await readFile(this.path, 'utf8'))
+      return parseIndex(await readFile(this.path, { encoding: 'utf8', signal }))
     } catch (error: unknown) {
       if (absent(error) || error instanceof InvalidUploadIndexError) {
         return { formatVersion: 3, records: [] }
@@ -142,31 +138,33 @@ export class DeepSeekUploadIndex {
   }
 
   /**
-   * 读取一条可复用映射。
-   * @param scope - 端点/API key 命名空间。
-   * @param variantId - 完整的请求图片转换身份。
-   * @param now - 当前 Unix 毫秒时间。
-   * @param refreshMarginMs - 低于该剩余生存期时不再复用映射。
-   * @returns 剩余生存期足够时返回映射。
+   * Read one reusable mapping.
+   * @param scope - endpoint/API-key namespace.
+   * @param variantId - complete request-image transformation identity.
+   * @param now - current Unix time in milliseconds.
+   * @param refreshMarginMs - remaining lifetime below which a mapping is not reused.
+   * @param signal - cancellation of the index read.
+   * @returns the mapping when it has enough lifetime remaining.
    */
   async get(
     scope: DeepSeekFileScopeType,
     variantId: ImageVariantIdType,
     now: number,
     refreshMarginMs: number,
+    signal?: AbortSignal,
   ): Promise<DeepSeekUploadRecord | undefined> {
-    const record = (await this.load()).records.find(candidate => (
+    const record = (await this.load(signal)).records.find(candidate => (
       candidate.scope === scope && candidate.variantId === variantId
     ))
     return record !== undefined && reusable(record, now, refreshMarginMs) ? record : undefined
   }
 
   /**
-   * 发布一次已完成上传；若另一进程已发布可复用映射，则保留胜出记录。
-   * @param candidate - 已完成的远程上传。
-   * @param now - 当前 Unix 毫秒时间。
-   * @param refreshMarginMs - 可复用所需的最小剩余生存期。
-   * @returns 胜出记录，以及候选是否进入索引。
+   * Publish a completed upload unless another process already published a reusable mapping.
+   * @param candidate - completed remote upload.
+   * @param now - current Unix time in milliseconds.
+   * @param refreshMarginMs - minimum reusable remaining lifetime.
+   * @returns the winning record and whether the candidate entered the index.
    */
   async commit(
     candidate: DeepSeekUploadRecord,
@@ -193,29 +191,28 @@ export class DeepSeekUploadIndex {
   }
 
   /**
-   * 移除一条精确映射，但不删除并发安装的后继代。
-   * @param scope - 端点/API key 命名空间。
-   * @param variantId - 完整的请求图片转换身份。
-   * @param fileId - 正在失效的精确远程代次。
+   * Remove exact mappings in one locked rewrite without deleting concurrently installed successors.
+   * @param scope - endpoint/API-key namespace.
+   * @param generations - exact remote generations being invalidated; pairs absent from the index are ignored.
    */
   async remove(
     scope: DeepSeekFileScopeType,
-    variantId: ImageVariantIdType,
-    fileId: DeepSeekFileIdType,
+    generations: readonly Pick<DeepSeekUploadRecord, 'variantId' | 'fileId'>[],
   ): Promise<void> {
+    const invalidated = new Set(generations.map(generation => `${generation.variantId}\0${generation.fileId}`))
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
     await withFileLock(this.path, async () => {
       const index = await this.load()
       const records = index.records.filter(record => !(
-        record.scope === scope && record.variantId === variantId && record.fileId === fileId
+        record.scope === scope && invalidated.has(`${record.variantId}\0${record.fileId}`)
       ))
       if (records.length !== index.records.length) await this.save({ formatVersion: 3, records })
     })
   }
 
   /**
-   * 移除某个远程命名空间的全部本地映射。
-   * @param scope - 端点/API key 命名空间。
+   * Remove every local mapping for one remote namespace.
+   * @param scope - endpoint/API-key namespace.
    */
   async clear(scope: DeepSeekFileScopeType): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })

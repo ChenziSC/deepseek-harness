@@ -21,7 +21,10 @@
       "path": "../../core/tools"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../tool-registry-native"
+    },
+    {
+      "path": "../tool-registry-ptc"
     }
   ]
 }

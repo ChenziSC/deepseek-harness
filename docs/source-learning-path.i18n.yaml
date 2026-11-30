@@ -1,6 +1,52 @@
-# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
-# side as of the last confirmed-consistent state. Both languages carry equal authority;
-# after editing either side, bring the other along and re-record with:
+# Bilingual-pair consistency record for source-learning-path.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/source-learning-path.md
-source-learning-path.md: b3db3991facef2807af58f77f41e865d4afb65c5
-source-learning-path.zh.md: efbfea7176aa3ad1117b628a02a8b4f7238e77cb
+/source-learning-path:
+  en: 4f3e2ff19321ae50
+  zh: 12439a3d674635f1
+/source-learning-path/how-to-use-this-path:
+  en: 212bb0a09f81f5e1
+  zh: 97c3c6a58ffd9588
+/source-learning-path/overall-mental-model:
+  en: 33d54c09b7410af6
+  zh: 148a35907d573adb
+/source-learning-path/lesson-0-from-command-entry-to-plugin-tree:
+  en: a751039a81b96c96
+  zh: 4f7bb539e59359db
+/source-learning-path/lesson-1-cordis-lifecycle-and-everything-is-a-plugin:
+  en: 5817a13895bb64fb
+  zh: ef90d92c60fbc3e6
+/source-learning-path/lesson-2-the-session-agent-and-agent-loop-spine:
+  en: af9e4c7be7426b57
+  zh: 542af0d08e2e2c24
+/source-learning-path/lesson-3-how-one-turn-advances:
+  en: e1fcf502b625d3db
+  zh: 30a0257e48f81cab
+/source-learning-path/lesson-4-why-model-visible-content-must-be-logged:
+  en: c7348c01ccba9138
+  zh: 7b50ee73b2aefb51
+/source-learning-path/lesson-5-persistence-projections-and-recovery:
+  en: 56cd7922840f3036
+  zh: 5c0758aa89c7aab6
+/source-learning-path/lesson-6-how-the-web-host-starts-and-connects-the-browser:
+  en: ddf0a576aab2df76
+  zh: 376359921b59f28c
+/source-learning-path/lesson-7-dynamic-client-modules-and-slots:
+  en: 15ccccb8412f165e
+  zh: 394204dd8b6b1ee4
+/source-learning-path/lesson-8-input-attachments-request-projection-settings-and-multiple-views:
+  en: dc56987448d2bca8
+  zh: 26e19911b2e5f33f
+/source-learning-path/lesson-9-subagents-background-jobs-and-experimental-agent-teams:
+  en: cc418d50c462b161
+  zh: 76a67d54e78d357d
+/source-learning-path/lesson-10-credential-records-and-interactive-authorization:
+  en: 6968dec7b9c76a58
+  zh: 9f6528a48f4d24bf
+/source-learning-path/lesson-11-capability-seams-and-code-execution:
+  en: 4e2ace20f91a0621
+  zh: 5de9da73d5764753
+/source-learning-path/maintenance-order-after-the-course:
+  en: 1457a8af3442b68a
+  zh: cb3bfd53f39579a5

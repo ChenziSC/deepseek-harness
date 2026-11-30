@@ -1,93 +1,210 @@
 /**
- * Models 设置页存储：用一个快照联接可配置提供方目录（`llm.providers`）、设置命名
- * 空间（共享 settings 镜像）和被引用凭据（`credentials.describe`）。Host 始终是
- * 唯一事实来源；每次变更都通过线协议写入，页面从下一次推送或重新获取的 describe
- * 重新渲染。
+ * Models settings page store: one snapshot joining the configurable-provider
+ * directory (`llm/listProviders` joined with `llm/listConfigurableProviders`),
+ * the settings namespaces (shared settings mirror),
+ * and the referenced credentials (`credentials/describe`). The host stays the
+ * single fact source — every mutation writes through the wire and the page
+ * re-renders from the next describe, pushed or refetched.
  */
 
+import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {
-  ConfigurableProviderView, CredentialView, IApiClient, SettingsNamespaceView,
+  CredentialInfo, LlmConfigurableProvider, LlmNativeAuth, LlmProviderInfo, SettingsNamespaceView,
 } from '@deepseek-ai/dsh-api-remotes/client'
-import type { SnapshotStore } from '@deepseek-ai/dsh-client-runtime/client'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-runtime/client'
+import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SettingsDescribeFace } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { SettingsSchemaOperations } from './schema-operations.ts'
 
-/**
- * 任意路由键遍历 dict schema 都会到达同一 profile 节点，因此查询使用一个不可能
- * 与已配置路由冲突的名称。
- */
-const PROBE_ROUTE = '\u0000probe'
+/** Row id of the pi-ai adapter, whose `providers` dict holds the pi-ai routes that the page adds and edits. */
+export const PI_AI_ADAPTER_NS = 'llm-pi-ai'
 
-/** 页面渲染的一行提供方。 */
-export interface ProviderRow {
-  /** 目录条目，包括路由 ID、展示名、设置地址和实时状态。 */
-  entry: ConfigurableProviderView
-  /** 是否有任一层配置此提供方，即其 profile 能否解析。 */
-  configured: boolean
-  /** 是否只有用户层携带 profile；移除后会恢复 base。 */
-  removable: boolean
-  /** 已解析 profile 指定凭据时，其凭据引用。 */
-  apiKeyEnv: string | undefined
-  /** describe 完成后 {@link apiKeyEnv} 对应的凭据状态。 */
-  credential: CredentialView | undefined
+/**
+ * Path of a route's profile in the pi-ai adapter's own form. Any route key
+ * walks a dict schema to the same profile node, so the path names one that
+ * cannot collide with a configured route.
+ */
+export const PI_AI_PROFILE_PATH: readonly string[] = ['providers', '\u0000probe']
+
+/** Field names of an object form node, in a fixed order. */
+function fieldsOf(node: unknown): string {
+  return Object.keys((node as { dict?: Record<string, unknown> } | undefined)?.dict ?? {}).toSorted().join('\n')
 }
 
-/** 页面快照。 */
+/**
+ * The namespace of the adapter that serves the routes of one settings
+ * namespace: it selects the editor layout, keys the provider-card extension
+ * seat, and is the namespace model discovery answers under. A namespace whose
+ * whole form is the pi-ai adapter's profile form is a pi-ai provider row, a
+ * plugin row beside the adapter's; every other route is configured in its
+ * adapter's own row.
+ * @param namespace - the view of the namespace that holds a route's profile.
+ * @param piAi - the pi-ai adapter's namespace view, when it is mounted.
+ * @param schema - settings schema operations.
+ * @returns the serving adapter's namespace.
+ */
+export function adapterNsOf(
+  namespace: SettingsNamespaceView,
+  piAi: SettingsNamespaceView | undefined,
+  schema: SettingsSchemaOperations,
+): string {
+  if (piAi === undefined || namespace.ns === piAi.ns) return namespace.ns
+  const profile = fieldsOf(schema.nodeAtPath(schema.rehydrate(piAi.schema), PI_AI_PROFILE_PATH))
+  return profile.length > 0 && fieldsOf(schema.rehydrate(namespace.schema)) === profile ? piAi.ns : namespace.ns
+}
+
+/** One provider row after joining the configurable directory with live routes. */
+export interface ProviderDirectoryEntry {
+  readonly provider: string
+  readonly displayName: string
+  readonly settingsNs: string
+  readonly settingsPath: readonly string[]
+  readonly active: boolean
+  readonly declared?: boolean
+  readonly defaultBaseURL?: string
+  readonly baseURLEnv?: readonly string[]
+  readonly nativeAuth?: LlmNativeAuth
+  readonly error?: string
+}
+
+/**
+ * Join declared configurable providers with the currently registered routes.
+ * @param registered - live provider routes in registration order.
+ * @param directory - declared configurable providers in declaration order.
+ * @returns account and official routes first, then other routes in their original order.
+ */
+export function joinProviderDirectory(
+  registered: readonly LlmProviderInfo[],
+  directory: readonly LlmConfigurableProvider[],
+): ProviderDirectoryEntry[] {
+  const active = new Set(registered.map(provider => provider.id))
+  const declared = new Set(directory.map(entry => entry.provider))
+  const rows: ProviderDirectoryEntry[] = directory.map(entry => ({
+    provider: entry.provider,
+    displayName: entry.displayName,
+    settingsNs: entry.settingsNs,
+    settingsPath: [...entry.settingsPath],
+    active: active.has(entry.provider),
+    ...entry.declared === undefined ? {} : { declared: entry.declared },
+    ...entry.defaultBaseURL === undefined ? {} : { defaultBaseURL: entry.defaultBaseURL },
+    ...entry.baseURLEnv === undefined ? {} : { baseURLEnv: entry.baseURLEnv },
+    ...entry.nativeAuth === undefined ? {} : { nativeAuth: entry.nativeAuth },
+    ...entry.error === undefined ? {} : { error: entry.error },
+  }))
+  for (const provider of registered) {
+    if (declared.has(provider.id)) continue
+    rows.push({
+      provider: provider.id,
+      displayName: provider.name,
+      settingsNs: '',
+      settingsPath: [],
+      active: true,
+    })
+  }
+  return rows.toSorted((left, right) =>
+    (left.provider === 'deepseek-account' ? 0 : left.provider === 'deepseek-official' ? 1 : 2)
+      - (right.provider === 'deepseek-account' ? 0 : right.provider === 'deepseek-official' ? 1 : 2))
+}
+
+/** One provider row the page renders. */
+export interface ProviderRow {
+  /** Account route has usable credentials for the configured inference origin. */
+  accountAvailable?: boolean
+  /** The directory entry (route id, display name, settings address, live state). */
+  entry: ProviderDirectoryEntry
+  /** Whether any layer configures this provider (its profile resolves). */
+  configured: boolean
+  /** Whether the user layer alone carries the profile (removal restores the base). */
+  removable: boolean
+  /** Namespace of the adapter that serves the route (see {@link adapterNsOf}). */
+  adapterNs: string
+  /** The credential reference the resolved profile names, when one does. */
+  apiKeyEnv: string | undefined
+  /** Credential state for {@link apiKeyEnv}, once described. */
+  credential: CredentialInfo | undefined
+  /**
+   * Credential state for the page's derived `<ROUTE>_API_KEY`, described only
+   * while the profile names no reference — the provider-card seat's
+   * `keyConfigured` fact for dormant and keyless rows, matching the editor's
+   * own derivation rule.
+   */
+  derivedCredential?: CredentialInfo
+  /** Redacted checks for named or native references; absent when their read failed. */
+  credentialChecks?: Readonly<Record<string, CredentialInfo>>
+}
+
+/** Page snapshot. */
 export interface ModelsSettingsState {
   status: 'idle' | 'loading' | 'ready' | 'error'
-  /** 整体加载失败文本；行级写入失败保留在编辑器中。 */
+  /** Whole-load failure text; row-level write failures stay in the editor. */
   error: string | null
-  /** 凭据补充失败；提供方/settings 行仍可使用。 */
+  /** Credential enrichment failure; provider/settings rows remain usable. */
   credentialError: string | null
-  /** settings 提供方是否接受写入。 */
+  /** Whether the settings provider accepts writes. */
   writable: boolean
-  /** 每个可配置提供方与其配置/凭据状态的联接结果。 */
+  /** Every configurable provider joined with its configured/credential state. */
   rows: readonly ProviderRow[]
-  /** 按 ns 索引的命名空间视图，供编辑器读取 schema/layers/secrets。 */
+  /** Namespace views by ns, for the editor's schema/layers/secrets. */
   namespaces: ReadonlyMap<string, SettingsNamespaceView>
 }
 
 /**
- * 线协议调用被拒绝时的可读文本。传输失败会以 Error 拒绝，Host 或运行时则可能
- * 用任意值拒绝，但页面仍必须显示内容。
- * @param error - 拒绝值。
- * @returns 要显示的消息。
- */
-export function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-/**
- * 为提供方路由派生常规凭据引用。v1 页面从不要求用户填写环境变量名，因此输入的键
- * 保存到该派生引用下，profile 则把它记录为 `apiKeyEnv`。
- * @param provider - 提供方路由 ID，如 `anthropic`、`minimax-cn`。
- * @returns 派生引用名，如 `MINIMAX_CN_API_KEY`。
+ * Derive the conventional credential reference for a provider route: the v1
+ * page never asks for an environment-variable name, so a typed key stores
+ * under this derived reference and the profile records it as `apiKeyEnv`.
+ * @param provider - provider route id (e.g. `anthropic`, `minimax-cn`).
+ * @returns the derived reference name (e.g. `MINIMAX_CN_API_KEY`).
  */
 export function deriveKeyRef(provider: string): string {
   return `${provider.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
 }
 
 /**
- * 手工声明路由可指定的线协议，从所属命名空间自身 schema 读取。它保持为 schema
- * 读取而不是线协议字段，使页面提供的选项不会与 adapter 接受的选项漂移；两者都
- * 来自同一个 `Config`。
- * @param namespace - 其 schema 声明 profile 结构的命名空间视图。
- * @param schema - settings schema 操作。
- * @returns 协议标识列表；schema 没有声明时为空列表。
+ * The wire protocols a hand-declared route may name, read out of the owning
+ * namespace's own schema. This stays a schema read rather than a wire field so
+ * the choices the page offers cannot drift from the ones the adapter accepts:
+ * both come from the same `Config`.
+ * @param namespace - the namespace view whose schema declares the profile fields.
+ * @param path - path from the namespace's root to the profile.
+ * @param schema - settings schema operations.
+ * @returns the protocol identifiers, or an empty list when the schema has none.
  */
 export function protocolChoices(
   namespace: SettingsNamespaceView | undefined,
+  path: readonly string[],
   schema: SettingsSchemaOperations,
 ): string[] {
   if (namespace === undefined) return []
-  const node = schema.nodeAtPath(schema.rehydrate(namespace.schema), ['providers', PROBE_ROUTE, 'api'])
+  const node = schema.nodeAtPath(schema.rehydrate(namespace.schema), [...path, 'api'])
   const list = (node as { type?: string; list?: readonly { value?: unknown }[] } | undefined)
   if (list?.type !== 'union' || list.list === undefined) return []
   return list.list.map(entry => entry.value).filter((value): value is string => typeof value === 'string')
 }
 
-/** 已解析 profile 指定的凭据引用，即其 `apiKeyEnv` 字段。 */
+/**
+ * The reasoning levels a pi-ai route's models may declare, read out of
+ * the owning namespace's own schema for the same reason as
+ * {@link protocolChoices}: the levels the page offers and the keys the
+ * adapter accepts in `reasoningEfforts` come from the same `Config`.
+ * @param namespace - the namespace view whose schema declares the profile fields.
+ * @param path - path from the namespace's root to the profile.
+ * @param schema - settings schema operations.
+ * @returns the levels in the schema's escalation order, or an empty list when the schema has none.
+ */
+export function reasoningLevelChoices(
+  namespace: SettingsNamespaceView | undefined,
+  path: readonly string[],
+  schema: SettingsSchemaOperations,
+): string[] {
+  if (namespace === undefined) return []
+  const node = schema.nodeAtPath(schema.rehydrate(namespace.schema), [...path, 'models', '0', 'reasoningEfforts'])
+  // `false | { [level]: value }`: the dict branch's key schema lists the levels.
+  const branches = (node as { list?: readonly { type?: string; sKey?: unknown }[] } | undefined)?.list ?? []
+  const keys = branches.find(branch => branch.type === 'dict')?.sKey as { list?: readonly { value?: unknown }[] } | undefined
+  return (keys?.list ?? []).map(entry => entry.value).filter((value): value is string => typeof value === 'string')
+}
+
+/** The credential reference a resolved profile names (its `apiKeyEnv` field). */
 function apiKeyEnvOf(
   namespace: SettingsNamespaceView | undefined,
   path: readonly string[],
@@ -100,59 +217,72 @@ function apiKeyEnvOf(
   return typeof ref === 'string' && ref.length > 0 ? ref : undefined
 }
 
-/** Models 设置页控制器；每个设置界面一个。 */
+/** The models settings page controller (one per settings surface). */
 export class ModelsSettingsStore {
-  /** 分区用于渲染的快照，来自符合 uSES 要求的存储。 */
+  /** The snapshot the section renders from (uSES-safe store). */
   readonly store: SnapshotStore<ModelsSettingsState> = createSnapshotStore<ModelsSettingsState>({
     status: 'idle', error: null, credentialError: null, writable: false, rows: [], namespaces: new Map(),
   })
 
-  /** 最新加载获胜；旧响应绝不覆盖新响应。 */
+  /** Latest load wins; an older response never overwrites a newer one. */
   private generation = 0
+  /** Callers follow the current refresh's outcome, including callers whose read was superseded. */
+  private readonly pendingLoads = new Set<PromiseWithResolvers<void>>()
 
   /**
-   * @param api - 线协议接口，包括 credentials/llm 领域和 settings 写入。
-   * @param describeFace - 共享镜像的 describe 接口，提供命名空间视图和可写性。
+   * @param ctx - the page plugin's context, whose `remote.llm` and
+   * `remote.credentials` namespaces carry the directory and credential reads.
+   * @param schema - settings-owned schema and immutable path operations.
+   * @param describeFace - the shared mirror's describe face (namespace views and writability).
    */
   constructor(
-    private readonly api: Pick<IApiClient, 'settings' | 'credentials' | 'llm'>,
+    private readonly ctx: ClientContext,
     private readonly schema: SettingsSchemaOperations,
     private readonly describeFace: SettingsDescribeFace,
   ) {}
 
   /**
-   * 刷新整个页面快照：并行读取提供方目录和镜像 settings 回答，再对所有被引用 ref
-   * 批量执行一次凭据 describe。提供方失败或缺少初始 settings 回答时保留最近正常行
-   * 并显示错误；settings 刷新失败则复用镜像持有的视图。
-   * @returns 无返回值；结果由快照承载。
+   * Refresh the whole page snapshot: the provider directory and the mirror's
+   * settings answer in parallel, then one batched credential describe over
+   * every referenced ref. Provider failure or absence of an initial settings
+   * answer keeps the last good rows and surfaces an error; a failed settings
+   * refresh reuses the mirror's held view. Concurrent callers resolve only
+   * after the current refresh publishes its ready or error snapshot.
+   * @returns resolution after the current snapshot is published.
+   * @throws the current read's unexpected rejection; superseded rejections are ignored.
    */
-  async load(): Promise<void> {
+  load(): Promise<void> {
+    const pending = Promise.withResolvers<void>()
+    this.pendingLoads.add(pending)
     const generation = ++this.generation
+    void this.read(generation).then(
+      () => { this.settleLoads(generation, (load) => { load.resolve() }) },
+      (error: unknown) => { this.settleLoads(generation, (load) => { load.reject(error) }) },
+    )
+    return pending.promise
+  }
+
+  /** Publish one joined answer; stale answers leave the current refresh in charge. */
+  private async read(generation: number): Promise<void> {
     this.store.update((s) => { s.status = 'loading'; s.error = null })
-    let providers: ConfigurableProviderView[]
-    let writable: boolean
-    let views: readonly SettingsNamespaceView[]
-    try {
-      const [providersResponse] = await Promise.all([
-        this.api.llm.providers({}),
-        this.describeFace.ensure(),
-      ])
-      if (!providersResponse.result.ok) throw new Error(providersResponse.result.error.message)
-      const mirrored = this.describeFace.getSnapshot()
-      if (mirrored.view === undefined) {
-        throw new Error(mirrored.error ?? 'settings are unavailable in this browser')
-      }
-      providers = providersResponse.result.value.providers
-      writable = mirrored.view.writable
-      views = mirrored.view.namespaces
-    } catch (error) {
-      if (generation !== this.generation) return
-      this.store.update((s) => {
-        s.status = 'error'
-        s.error = error instanceof Error ? error.message : String(error)
-      })
+    const [registered, declared] = await Promise.all([
+      this.ctx.remote.llm.listProviders(),
+      this.ctx.remote.llm.listConfigurableProviders(),
+      this.describeFace.ensure(),
+    ])
+    if (generation !== this.generation) return
+    if (!registered.ok) { this.failLoad(registered.error.message); return }
+    if (!declared.ok) { this.failLoad(declared.error.message); return }
+    const mirrored = this.describeFace.getSnapshot()
+    if (mirrored.view === undefined) {
+      /* v8 ignore next -- SettingsDescribeFace.ensure settles with a view or the read's error */
+      if (mirrored.error === null) throw new Error('settings describe settled with neither a view nor an error')
+      this.failLoad(mirrored.error)
       return
     }
+    const providers = joinProviderDirectory(registered.value, declared.value)
+    const writable = mirrored.view.writable
+    const views: readonly SettingsNamespaceView[] = mirrored.view.namespaces
     const namespaces = new Map(views.map(view => [view.ns, view]))
     const rows: ProviderRow[] = providers.map((entry) => {
       const namespace = namespaces.get(entry.settingsNs)
@@ -166,23 +296,30 @@ export class ModelsSettingsStore {
         entry,
         configured,
         removable,
-        apiKeyEnv: apiKeyEnvOf(namespace, entry.settingsPath, this.schema),
+        adapterNs: namespace === undefined ? entry.settingsNs : adapterNsOf(namespace, namespaces.get(PI_AI_ADAPTER_NS), this.schema),
+        apiKeyEnv: entry.provider === 'deepseek-account' ? undefined : apiKeyEnvOf(namespace, entry.settingsPath, this.schema),
         credential: undefined,
       }
     })
-    const refs = [...new Set(rows.flatMap(row => row.apiKeyEnv === undefined ? [] : [row.apiKeyEnv]))]
-    let credentials: Record<string, CredentialView> = {}
-    let credentialError: string | null = null
-    if (refs.length > 0) {
-      try {
-        const response = await this.api.credentials.describe({ refs })
-        // 凭据状态只是 Models 页的补充信息：业务拒绝和传输失败都不会让整体加载失败。
-        // 下方 onboarding 投影仍保留失败类别差异。
-        if (response.result.ok) credentials = response.result.value.credentials
-        else credentialError = response.result.error.message
-      } catch (error) {
-        credentialError = messageOf(error)
+    if (rows.some(row => row.entry.provider === 'deepseek-account')) {
+      const catalog = await this.ctx.remote.session.modelCatalog()
+      for (const row of rows) {
+        if (row.entry.provider === 'deepseek-account') row.accountAvailable = catalog.ok
+          && catalog.value.groups.some(group => group.id === 'deepseek-account' && group.models.length > 0)
       }
+    }
+    const refs = [...new Set(rows.filter(row => row.entry.provider !== 'deepseek-account').flatMap(row =>
+      row.apiKeyEnv === undefined ? [deriveKeyRef(row.entry.provider), ...row.entry.nativeAuth?.env ?? []] : [row.apiKeyEnv]))]
+    const credentials: Record<string, CredentialInfo> = {}
+    let credentialError: string | null = null
+    // credentials.describe accepts at most 64 references per request.
+    for (let index = 0; index < refs.length; index += 64) {
+      const response = await this.ctx.remote.credentials.describe(refs.slice(index, index + 64))
+      // Credential state is an enrichment for the Models page: a failure
+      // degrades the badge instead of failing the load. The onboarding
+      // projection below retains the failure distinction.
+      if (response.ok) Object.assign(credentials, response.value)
+      else { credentialError = response.error.message; break }
     }
     if (generation !== this.generation) return
     this.store.update((s) => {
@@ -190,13 +327,40 @@ export class ModelsSettingsStore {
       s.error = null
       s.credentialError = credentialError
       s.writable = writable
-      s.rows = rows.map(row => ({
-        ...row,
-        ...row.apiKeyEnv !== undefined && credentials[row.apiKeyEnv] !== undefined
-          ? { credential: credentials[row.apiKeyEnv] }
-          : {},
-      }))
+      s.rows = rows.filter(row => row.entry.provider !== 'deepseek-account' || row.accountAvailable === true).map((row) => {
+        if (row.entry.provider === 'deepseek-account') return row
+        const named = row.apiKeyEnv === undefined ? undefined : credentials[row.apiKeyEnv]
+        const derived = row.apiKeyEnv !== undefined ? undefined : credentials[deriveKeyRef(row.entry.provider)]
+        return {
+          ...row,
+          ...named === undefined ? {} : { credential: named },
+          ...derived === undefined ? {} : { derivedCredential: derived },
+          ...credentialError === null ? { credentialChecks: Object.fromEntries(
+            (row.apiKeyEnv === undefined ? row.entry.nativeAuth?.env ?? [] : [row.apiKeyEnv])
+              .flatMap((ref) => {
+                const info = credentials[ref]
+                return info === undefined ? [] : [[ref, info] as const]
+              }),
+          ) } : {},
+        }
+      })
       s.namespaces = namespaces
+    })
+  }
+
+  /** Settle callers only while this read still owns the current refresh. */
+  private settleLoads(generation: number, settle: (load: PromiseWithResolvers<void>) => void): void {
+    if (generation !== this.generation) return
+    const pending = [...this.pendingLoads]
+    this.pendingLoads.clear()
+    for (const load of pending) settle(load)
+  }
+
+  /** Publish the current joined read's failure text. */
+  private failLoad(message: string): void {
+    this.store.update((s) => {
+      s.status = 'error'
+      s.error = message
     })
   }
 }
@@ -213,6 +377,7 @@ export class ModelsSettingsStore {
  */
 export function providerUsable(row: ProviderRow): boolean {
   if (!row.entry.active) return false
+  if (row.entry.provider === 'deepseek-account') return row.accountAvailable === true
   if (row.apiKeyEnv === undefined) return true
   return row.credential?.configured === true
 }

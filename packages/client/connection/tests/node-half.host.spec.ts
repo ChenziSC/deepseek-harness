@@ -2,29 +2,67 @@
 import { EventEmitter, once } from 'node:events'
 import { createServer, request as httpRequest } from 'node:http'
 import { PassThrough, Readable } from 'node:stream'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'node:net'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { ApiProxy } from '@deepseek-ai/dsh-host-apiproxy/api'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
-import { RpcId, type ClientRequest } from '@deepseek-ai/dsh-host-apiproxy/api'
-import type { WebServer, WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
-import { API_PATH, apply, HOST_EVENTS_PATH, inject, MUX_EVENTS_PATH, type HostConnectionHandle } from '../src/index.ts'
+import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
+import type { IndexInjection, WebServer, WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import {
+  API_PATH,
+  Config,
+  type RpcId,
+  apply,
+  inject,
+  type ClientRequest,
+  type ConnectionConfig,
+  type HostConnectionHandle,
+  type PeerScope,
+} from '../src/index.ts'
 import { DEFAULT_MAX_REQUEST_BODY_BYTES } from '../src/http-bridge.ts'
+import { provideBrowserCredentials } from './browser-credentials.ts'
+import * as Token from '@deepseek-ai/dsh-host-authentication-token'
+import { BrowserAuth } from '@deepseek-ai/dsh-host-authentication-token/src/browser-auth.ts'
+
+/** The Peer an index render speaks for; this listener reads no field of it. */
+const PAGE_PEER = { principal: { kind: 'owner' } } as Parameters<WebServer['renderIndex']>[1]
 
 /** Structural webServer fake recording both route registries. */
 function fakeHttpServer(
+  ctx: Context,
   routes: WebRoute[],
   upgrades: WebUpgradeRoute[],
-): Pick<WebServer, 'register' | 'registerUpgrade' | 'tapIndex' | 'port'> {
+  host = '127.0.0.1',
+  protocol: WebServer['protocol'] = 'http:',
+): Pick<WebServer, 'register' | 'registerUpgrade' | 'tapIndex' | 'port' | 'host' | 'protocol'> {
   return {
-    register(route) {
+    host,
+    protocol,
+    register(route: WebRoute) {
       if (routes.some(candidate => candidate.kind === route.kind && candidate.path === route.path)) {
         throw new Error(`duplicate route ${route.path}`)
       }
-      routes.push(route)
-      return () => { routes.splice(routes.indexOf(route), 1) }
+      const registered: WebRoute = {
+        ...route,
+        async handler(request, response, peer) {
+          if (peer !== undefined) return route.handler(request, response, peer)
+          if (response.destroyed) return
+          const facts = { headers: request.headers, method: request.method, socket: request.socket,
+            url: new URL(request.url ?? '/', `${protocol}//localhost`), transport: 'http' as const }
+          const policy = typeof route.auth === 'function' ? route.auth(facts) : route.auth ?? 'required'
+          const admission = ctx.bail('webserver/authorize', facts, policy)
+          if (admission?.kind === 'deny') {
+            response.writeHead(admission.status)
+            response.end(admission.status === 401 ? 'unauthorized' : admission.status === 503 ? 'authentication unavailable' : 'forbidden')
+            return
+          }
+          await route.handler(request, response, admission?.peer)
+        },
+      }
+      routes.push(registered)
+      return () => { routes.splice(routes.indexOf(registered), 1) }
     },
     registerUpgrade(route) {
       upgrades.push(route)
@@ -37,32 +75,39 @@ function fakeHttpServer(
 
 /** Bodyless GET carrying the given headers (enough for the trust fence + bridge). */
 function fakeRequest(headers: Record<string, string>, url = `${API_PATH}/session.list`): IncomingMessage {
-  const request = Readable.from([]) as unknown as IncomingMessage
-  Object.assign(request, { url, method: 'GET', headers })
+  const request = Readable.from([]) as IncomingMessage
+  Object.assign(request, { url, method: 'GET', headers, socket: { destroyed: false } })
   return request
 }
 
 /** JSON POST carrying a complete client-request envelope. */
 function fakePost(headers: Record<string, string>, url: string, body: unknown): IncomingMessage {
-  const request = Readable.from([Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage
-  Object.assign(request, { url, method: 'POST', headers: { 'content-type': 'application/json', ...headers } })
+  const request = Readable.from([Buffer.from(JSON.stringify(body))]) as IncomingMessage
+  Object.assign(request, { url, method: 'POST', headers: { 'content-type': 'application/json', ...headers }, socket: { destroyed: false } })
   return request
 }
 
 /** Raw POST for malformed-body and media-type boundary cases. */
 function fakeRawPost(headers: Record<string, string>, url: string, body: string): IncomingMessage {
-  const request = Readable.from([Buffer.from(body)]) as unknown as IncomingMessage
+  const request = Readable.from([Buffer.from(body)]) as IncomingMessage
   Object.assign(request, { url, method: 'POST', headers })
   return request
 }
 
 /** Response recorder compatible with both the fence's short-circuit and the bridge. */
-function fakeResponse(): { response: ServerResponse; state: { status?: number; body?: unknown } } {
-  const state: { status?: number; body?: unknown } = {}
+function fakeResponse(): {
+  response: ServerResponse
+  state: { status?: number; headers?: Record<string, string>; body?: unknown }
+} {
+  const state: { status?: number; headers?: Record<string, string>; body?: unknown } = {}
   const chunks: Buffer[] = []
   const response = Object.assign(new EventEmitter(), {
     writableEnded: false,
-    writeHead(value: number) { state.status = value; return this },
+    writeHead(value: number, headers?: Record<string, string>) {
+      state.status = value
+      if (headers !== undefined) state.headers = headers
+      return this
+    },
     write(value: string | Uint8Array) { chunks.push(Buffer.from(value)); return true },
     end(this: { writableEnded: boolean }, value?: unknown) {
       if (typeof value === 'string' || value instanceof Uint8Array) chunks.push(Buffer.from(value))
@@ -75,22 +120,287 @@ function fakeResponse(): { response: ServerResponse; state: { status?: number; b
   return { response, state }
 }
 
-async function mounted(config?: { trustedHosts?: string[] }): Promise<{
+async function mountConnection(ctx: Context, config?: ConnectionConfig & { cookieMaxAgeDays?: number }) {
+  const connection = ctx.plugin({ inject: [...inject], apply }, config)
+  await connection.await()
+  const token = ctx.plugin(Token, { cookieMaxAgeDays: config?.cookieMaxAgeDays ?? 30 })
+  await token.await()
+  return {
+    await: async () => {},
+    dispose: async () => { await token.dispose(); await connection.dispose() },
+  }
+}
+
+async function mounted(
+  config?: ConnectionConfig & { cookieMaxAgeDays?: number },
+  protocol: WebServer['protocol'] = 'http:',
+  credentials?: CredentialProvider,
+): Promise<{
+  ctx: Context
   routes: WebRoute[]
   upgrades: WebUpgradeRoute[]
+  connection: HostConnectionHandle
   dispose: () => Promise<void>
 }> {
   const ctx = new Context()
   const routes: WebRoute[] = []
   const upgrades: WebUpgradeRoute[] = []
-  ctx.provide('webServer', fakeHttpServer(routes, upgrades) as WebServer)
-  ctx.provide('apiProxy', {} as unknown as ApiProxy)
-  const fiber = ctx.plugin({ inject: [...inject], apply }, config)
+  if (credentials === undefined) provideBrowserCredentials(ctx)
+  else ctx.provide('credentials', credentials)
+  ctx.provide('webServer', fakeHttpServer(ctx, routes, upgrades, '127.0.0.1', protocol) as WebServer)
+  const fiber = await mountConnection(ctx, config)
   await fiber.await()
-  return { routes, upgrades, dispose: () => fiber.dispose() }
+  return {
+    ctx,
+    routes,
+    upgrades,
+    connection: ctx.get('connection') as HostConnectionHandle,
+    dispose: () => fiber.dispose(),
+  }
+}
+
+/** Read the test root's token implementation without a production URL service. */
+async function loginUrl(ctx: Context, base: string): Promise<URL> {
+  const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, 30)
+  return new URL(auth.authenticatedUrl(base))
+}
+
+/** Exchange the root token through the owning plugin's HTTP middleware. */
+async function browserCookie(ctx: Context, authority: string): Promise<string> {
+  const url = await loginUrl(ctx, `http://${authority}`)
+  const exchanged = fakeResponse()
+  await ctx.waterfall('webserver/request',
+    fakeRequest({ host: authority }, `${url.pathname}${url.search}`), exchanged.response, async () => {})
+  const setCookie = exchanged.state.headers?.['set-cookie']
+  if (setCookie === undefined) throw new Error('browser token exchange did not set a cookie')
+  return setCookie.split(';', 1)[0]!
 }
 
 describe('connection node half', () => {
+  it('reports provider failures on custom RPC routes without writing to a destroyed response', async () => {
+    const { ctx, connection, routes, dispose } = await mounted()
+    const handler = vi.fn(async () => ({ ok: true as const, value: null }))
+    try {
+      ctx.connection.authentication.register({ authenticate() { throw new Error('provider unavailable') } })
+      connection.rpc.handle('/custom', handler)
+      const route = routes.find(route => route.path === '/custom')!
+      const failed = fakeResponse()
+      await route.handler(fakeRequest({ host: 'localhost' }, '/custom/read'), failed.response)
+      expect(failed.state).toMatchObject({ status: 503, body: 'authentication unavailable' })
+      const disconnected = fakeResponse()
+      Object.assign(disconnected.response, { destroyed: true })
+      await route.handler(fakeRequest({ host: 'localhost' }, '/custom/read'), disconnected.response)
+      expect(disconnected.state).toEqual({})
+      expect(handler).not.toHaveBeenCalled()
+    } finally {
+      await dispose()
+    }
+  })
+
+  it('dispatches already admitted Peers without checking credentials again', async () => {
+    const { ctx, connection, routes, dispose } = await mounted()
+    const peer = connection.createPeer({ principal: { kind: 'owner' } })
+    const authenticate = vi.fn(() => undefined)
+    const handler = vi.fn(async () => ({ ok: true as const, value: null }))
+    ctx.connection.authentication.register({ authenticate })
+    connection.rpc.intercept('/api', () => true, handler)
+    connection.rpc.handle('/custom', handler)
+    try {
+      for (const channel of ['/api', '/custom']) {
+        const route = routes.find(route => route.path === channel)!
+        const response = fakeResponse()
+        await route.handler(fakePost({ host: 'untrusted.example' }, `${channel}/read`, {
+          type: 'client-request', rpcId: 'admitted', method: 'read', payload: {},
+        }), response.response, peer)
+        expect(response.state.status).toBe(200)
+        const disconnected = fakeResponse()
+        Object.assign(disconnected.response, { destroyed: true })
+        await route.handler(fakeRequest({ host: 'untrusted.example' }), disconnected.response, peer)
+        expect(disconnected.state).toEqual({})
+      }
+      expect(authenticate).not.toHaveBeenCalled()
+      expect(handler).toHaveBeenCalledTimes(2)
+    } finally { await dispose() }
+  })
+
+  it('runs request admission after authentication and removes it with its owning fiber', async () => {
+    const { ctx, routes, dispose } = await mounted()
+    let admitted = 0
+    const guard = ctx.plugin({ apply(owner: Context) {
+      owner.on('connection/request', async (_request, response) => {
+        admitted++
+        response.writeHead(503)
+        response.end()
+      })
+    } })
+    try {
+      await guard.await()
+      const unauthorized = fakeResponse()
+      await routes[0]!.handler(fakeRequest({ host: 'localhost' }), unauthorized.response)
+      expect(unauthorized.state.status).toBe(401)
+      expect(admitted).toBe(0)
+      const headers = { host: 'localhost', cookie: await browserCookie(ctx, 'localhost') }
+      const refused = fakeResponse()
+      await routes[0]!.handler(fakeRequest(headers), refused.response)
+      expect(refused.state.status).toBe(503)
+      expect(admitted).toBe(1)
+      await guard.dispose()
+      const allowed = fakeResponse()
+      await routes[0]!.handler(fakeRequest(headers), allowed.response)
+      expect(allowed.state.status).toBe(404)
+      expect(admitted).toBe(1)
+    } finally { await guard.dispose(); await dispose() }
+  })
+
+  it('awaits delegated response transfer before releasing the admission listener', async () => {
+    const { ctx, routes, connection, dispose } = await mounted()
+    const entered = Promise.withResolvers<undefined>()
+    const finish = Promise.withResolvers<undefined>()
+    let completed = false
+    connection.fetch.register({ path: '/api/held', methods: ['GET'], requestBody: 'buffered',
+      async fetch() {
+        return new Response(new ReadableStream({ async start(controller) {
+          entered.resolve(undefined)
+          await finish.promise
+          controller.close()
+        } }))
+      },
+    })
+    const remove = ctx.on('connection/request', async (_request, _response, next) => {
+      await next()
+      completed = true
+    })
+    const response = fakeResponse()
+    const pending = routes[0]!.handler(fakeRequest({ host: 'localhost', cookie: await browserCookie(ctx, 'localhost') }, '/api/held'), response.response)
+    try {
+      await entered.promise
+      expect(completed).toBe(false)
+      finish.resolve(undefined)
+      await pending
+      expect(completed).toBe(true)
+    } finally { finish.resolve(undefined); await pending; remove(); await dispose() }
+  })
+
+  it('provides the carrier-neutral service without a Web server', async () => {
+    const ctx = new Context()
+    provideBrowserCredentials(ctx)
+    const fiber = await mountConnection(ctx)
+    try {
+      await fiber.await()
+      const connection = ctx.get('connection') as HostConnectionHandle
+      const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, 30)
+      const exchange = fakeResponse()
+      auth.authorizeIndex(fakeRequest({ host: 'localhost' }, auth.authenticatedUrl('http://localhost/')), exchange.response)
+      const cookie = exchange.state.headers?.['set-cookie']?.split(';', 1)[0]
+      if (cookie === undefined) throw new Error('default cookie missing')
+      const admitted = connection.admit(fakeRequest({ host: 'localhost', cookie }))
+      if ('rejection' in admitted) throw new Error('carrier-neutral authentication failed')
+      expect(admitted.peer.principal).toEqual({ kind: 'owner' })
+      expect(admitted.peer).not.toBe(connection.browserPeer)
+    } finally {
+      await fiber.dispose()
+    }
+  })
+
+  it('accepts the bind address of a web carrier attached after Connection', async () => {
+    const ctx = new Context()
+    const routes: WebRoute[] = []
+    const upgrades: WebUpgradeRoute[] = []
+    provideBrowserCredentials(ctx)
+    const fiber = await mountConnection(ctx, { trustedHosts: ['harness.example'] })
+    try {
+      await fiber.await()
+      const connection = ctx.get('connection') as HostConnectionHandle
+      const web = ctx.plugin((webCtx) => {
+        webCtx.provide('webServer', fakeHttpServer(ctx, routes, upgrades, '10.1.2.3') as WebServer)
+      })
+      try {
+        await web.await()
+        await expect.poll(() => routes.find(route => route.path === API_PATH)).toBeDefined()
+        const bound = await browserCookie(ctx, '10.1.2.3:3080')
+        expect(connection.admit(fakeRequest({ host: '10.1.2.3:3080', cookie: bound }))).toHaveProperty('peer')
+      } finally {
+        await web.dispose()
+      }
+    } finally {
+      await fiber.dispose()
+    }
+  })
+
+  it('uses the TLS default port for markerless exact-authority grants', async () => {
+    const { connection, dispose } = await mounted({ trustedHosts: ['tls.example:443', 'plain.example:80'] }, 'https:')
+    try {
+      expect(connection.admit(fakeRequest({ host: 'tls.example' }))).toEqual({ rejection: 401 })
+      expect(connection.admit(fakeRequest({ host: 'plain.example' }))).toEqual({ rejection: 403 })
+      expect(connection.admit(fakeRequest({ host: 'tls.example:444' }))).toEqual({ rejection: 403 })
+    } finally {
+      await dispose()
+    }
+  })
+
+  it('marks the minted browser cookie Secure from the mounted listener protocol', async () => {
+    for (const [protocol, secure] of [['http:', false], ['https:', true]] as const) {
+      const { ctx, connection, dispose } = await mounted(undefined, protocol)
+      try {
+        const url = await loginUrl(ctx, 'http://127.0.0.1:3080')
+        const exchanged = fakeResponse()
+        await ctx.waterfall('webserver/request',
+          fakeRequest({ host: '127.0.0.1:3080', 'x-forwarded-proto': secure ? 'http' : 'https' }, `${url.pathname}${url.search}`),
+          exchanged.response, async () => {},
+        )
+        const setCookie = exchanged.state.headers?.['set-cookie']
+        expect(setCookie?.endsWith('; Secure'), protocol).toBe(secure)
+        if (setCookie === undefined) throw new Error('browser token exchange did not set a cookie')
+        expect(connection.admit(fakeRequest({
+          host: '127.0.0.1:3080',
+          cookie: setCookie.split(';', 1)[0]!,
+        }))).toHaveProperty('peer')
+      } finally {
+        await dispose()
+      }
+    }
+  })
+
+  it('declares browser recovery timing as a synced field and injects nothing into served pages', async () => {
+    expect(Config({ recovery: { generationReadyTimeoutMs: 25_000 } }).recovery?.get()).toEqual({
+      backoffBaseMs: 500, backoffFactor: 2, backoffMaxMs: 10_000,
+      generationReadyWarnMs: 3_000, generationReadyTimeoutMs: 25_000,
+    })
+    const { ctx, dispose } = await mounted(Config({ recovery: { generationReadyTimeoutMs: 25_000 } }))
+    try {
+      const rows: IndexInjection[] = []
+      ctx.emit('webserver/index-inject', rows, PAGE_PEER)
+      expect(rows).toEqual([])
+    } finally {
+      await dispose()
+    }
+  })
+
+  it.each([
+    { recovery: { backoffBaseMs: 0 }, error: /backoffBaseMs/ },
+    { recovery: { backoffFactor: NaN }, error: /backoffFactor.*finite/ },
+  ])('rejects invalid recovery timing before acquiring Host resources: $recovery', ({ recovery, error }) => {
+    const ctx = new Context()
+    expect(() => { apply(ctx, Config({ recovery })) }).toThrow(error)
+    expect(ctx.get('connection')).toBeUndefined()
+  })
+
+  it('reports allowsRemoteAuthorities from validated trustedHosts only', async () => {
+    const cases: { trustedHosts: string[]; expected: boolean }[] = [
+      { trustedHosts: ['127.0.0.1', 'localhost', '[::1]'], expected: false },
+      { trustedHosts: ['harness.example'], expected: true },
+      { trustedHosts: ['127.0.0.1', 'harness.example'], expected: true },
+    ]
+    for (const { trustedHosts, expected } of cases) {
+      const deployment = await mounted({ trustedHosts })
+      try {
+        expect(deployment.connection.allowsRemoteAuthorities, trustedHosts.join(',')).toBe(expected)
+      } finally {
+        await deployment.dispose()
+      }
+    }
+  })
+
   it('reserves enough default carrier capacity for the 200 MiB image batch', () => {
     expect(DEFAULT_MAX_REQUEST_BODY_BYTES).toBe(300 * 1024 * 1024)
     expect(DEFAULT_MAX_REQUEST_BODY_BYTES).toBeGreaterThan(Math.ceil(200 * 1024 * 1024 * 4 / 3) + 1024 * 1024)
@@ -99,11 +409,10 @@ describe('connection node half', () => {
   it('fails loud when the carrier cap cannot hold the configured image batch', () => {
     const ctx = new Context()
     const routes: WebRoute[] = []
-    ctx.provide('webServer', fakeHttpServer(routes, []) as WebServer)
+    ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
     ctx.provide('attachments', {
       imageLimits: { maxMessageImageBytes: 20 * 1024 * 1024 },
     } as AttachmentStore)
-    ctx.provide('apiProxy', {} as ApiProxy)
     expect(() => { apply(ctx, { maxRequestBodyBytes: 1024 }) })
       .toThrow(/must be at least .* aggregate image limit/)
     expect(routes).toHaveLength(0)
@@ -113,47 +422,21 @@ describe('connection node half', () => {
     const routes: WebRoute[] = []
     const upgrades: WebUpgradeRoute[] = []
     const ctx = new Context()
-    ctx.provide('webServer', fakeHttpServer(routes, upgrades) as WebServer)
-    ctx.provide('apiProxy', {} as unknown as ApiProxy)
-    const fiber = ctx.plugin({ inject: [...inject], apply }, { trustedHosts: ['harness.internal/path'] })
-    await expect(fiber).rejects.toThrow(/not a bare host\[:port\] authority/)
+    provideBrowserCredentials(ctx)
+    ctx.provide('webServer', fakeHttpServer(ctx, routes, upgrades) as WebServer)
+    await expect(mountConnection(ctx, { trustedHosts: ['harness.internal/path'] })).rejects.toThrow(/not a bare host\[:port\] authority/)
     expect(routes).toHaveLength(0)
     expect(upgrades).toHaveLength(0)
   })
 
-  it('registers one HTTP route plus one upgrade route per downlink and removes all three with the fiber', async () => {
+  it('registers the API and connect HTTP routes and removes them with the fiber', async () => {
     const { routes, upgrades, dispose } = await mounted()
-    expect(routes).toHaveLength(1)
+    expect(routes).toHaveLength(2)
     expect(routes[0]).toMatchObject({ kind: 'prefix', path: API_PATH })
-    expect(upgrades.map(route => route.path)).toEqual([MUX_EVENTS_PATH, HOST_EVENTS_PATH])
+    expect(upgrades).toHaveLength(0)
     await dispose()
     expect(routes).toHaveLength(0)
     expect(upgrades).toHaveLength(0)
-  })
-
-  it('requires WebSocket upgrade for network GETs to either event path', async () => {
-    const { routes, dispose } = await mounted()
-    for (const path of [MUX_EVENTS_PATH, HOST_EVENTS_PATH]) {
-      const { response, state } = fakeResponse()
-      await routes[0]!.handler(fakeRequest({ host: '127.0.0.1:3080' }, path), response)
-      expect(state.status).toBe(426)
-      expect(state.body).toBe('upgrade required')
-    }
-    await dispose()
-  })
-
-  it('rejects an untrusted WebSocket upgrade before protocol negotiation', async () => {
-    const { upgrades, dispose } = await mounted()
-    const socket = new PassThrough()
-    const chunks: Buffer[] = []
-    socket.on('data', (chunk: Buffer) => { chunks.push(chunk) })
-    const ended = once(socket, 'end')
-    await upgrades[0]!.handler(fakeRequest({
-      host: 'harness.example', origin: 'http://harness.example', 'sec-fetch-site': 'same-origin',
-    }, MUX_EVENTS_PATH), socket, Buffer.alloc(0))
-    await ended
-    expect(Buffer.concat(chunks).toString()).toContain('HTTP/1.1 403 Forbidden')
-    await dispose()
   })
 
   it('refuses an untrusted Host on any /api path before the bridge runs', async () => {
@@ -167,65 +450,84 @@ describe('connection node half', () => {
     await dispose()
   })
 
-  it('pins privileged methods to loopback even for a declared trusted authority', async () => {
-    const { routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
-    // The privileged set: native dialogs plus the whole settings/credential
-    // configuration plane, reads included, plus the one method that makes the
-    // host fetch a caller-chosen URL. The same declared authority reaches
-    // ordinary reads (carrier-level 404 from the empty proxy proves the fence
-    // passed), but each privileged method stays loopback-only and 403s.
-    for (const method of [
-      'host.pickDirectory', 'host.openPath',
-      'settings.describe', 'settings.openDocument', 'settings.update', 'settings.replace', 'settings.mutate',
-      'credentials.describe', 'credentials.set', 'credentials.unset',
-      'llm.discoverModels',
-      // A composition names the plugins a session runs: reading one is
-      // reconnaissance, and copy/remove/openDocument manage the roster and
-      // drive the host desktop.
-      'agentPreset.read', 'agentPreset.copy', 'agentPreset.openDocument', 'agentPreset.remove',
-    ]) {
+  it('requires the same browser session for every method on every trusted authority', async () => {
+    const { ctx, routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
+    const methods = [
+      'session/openWorkspacePath',
+      'llm/discoverModels', 'skills/list', 'agentPresets/list',
+    ]
+    for (const method of methods) {
       const denied = fakeResponse()
-      await routes[0]!.handler(
-        fakeRequest({ host: 'harness.example' }, `${API_PATH}/${method}`),
-        denied.response,
-      )
-      expect(denied.state.status).toBe(403)
-      expect(denied.state.body).toBe('forbidden')
+      await routes[0]!.handler(fakeRequest({ host: 'harness.example' }, `${API_PATH}/${method}`), denied.response)
+      expect([method, denied.state.status, denied.state.body]).toEqual([method, 401, 'unauthorized'])
     }
-    const read = fakeResponse()
-    await routes[0]!.handler(fakeRequest({ host: 'harness.example' }), read.response)
-    expect(read.state.status).not.toBe(403)
+
+    const cookie = await browserCookie(ctx, 'harness.example')
+    for (const method of methods) {
+      const allowed = fakeResponse()
+      await routes[0]!.handler(
+        fakeRequest({ host: 'harness.example', cookie }, `${API_PATH}/${method}`),
+        allowed.response,
+      )
+      expect([method, allowed.state.status]).toEqual([method, 404])
+    }
+
+    const forged = fakeResponse()
+    await routes[0]!.handler(fakeRequest({ host: 'localhost:3080' }), forged.response)
+    expect(forged.state).toMatchObject({ status: 401, body: 'unauthorized' })
     await dispose()
   })
 
   it('passes loopback and declared-authority requests through to the bridge', async () => {
-    const { routes, dispose } = await mounted({ trustedHosts: ['harness.example:3080', '192.168.1.5'] })
+    const { ctx, routes, dispose } = await mounted({ trustedHosts: ['harness.example:3080', '192.168.1.5'] })
     // Loopback, no browser markers (curl shape): the fence passes; the carrier
     // answers 404 for a GET unary path — proof the bridge ran.
     const loopback = fakeResponse()
-    await routes[0]!.handler(fakeRequest({ host: '127.0.0.1:3080' }), loopback.response)
+    await routes[0]!.handler(fakeRequest({
+      host: '127.0.0.1:3080',
+      cookie: await browserCookie(ctx, '127.0.0.1:3080'),
+    }), loopback.response)
     expect(loopback.state.status).toBe(404)
-    // An all-interfaces composition derives port-less LAN IP literals, which
-    // pass markerless curl on any port.
     const lan = fakeResponse()
-    await routes[0]!.handler(fakeRequest({ host: '192.168.1.5:3080' }), lan.response)
+    await routes[0]!.handler(fakeRequest({
+      host: '192.168.1.5:3080',
+      cookie: await browserCookie(ctx, '192.168.1.5:3080'),
+    }), lan.response)
     expect(lan.state.status).toBe(404)
     // Declared public authority, same-origin browser shape.
     const declared = fakeResponse()
     await routes[0]!.handler(fakeRequest({
-      host: 'harness.example:3080', origin: 'http://harness.example:3080', 'sec-fetch-site': 'same-origin',
+      host: 'harness.example:3080',
+      origin: 'http://harness.example:3080',
+      'sec-fetch-site': 'same-origin',
+      cookie: await browserCookie(ctx, 'harness.example:3080'),
     }), declared.response)
     expect(declared.state.status).toBe(404)
     await dispose()
   })
 
-  it('provides a disposable dedicated RPC channel without requiring apiProxy', async () => {
+  it('shares its configured trust and authentication policy with sibling routes', async () => {
+    const { ctx, connection, dispose } = await mounted({ trustedHosts: ['harness.example'] })
+    const loopback = fakeRequest({ host: '127.0.0.1:3080' })
+    const declared = fakeRequest({ host: 'harness.example' })
+
+    expect(connection.admit(loopback)).toEqual({ rejection: 401 })
+    expect(connection.admit(declared)).toEqual({ rejection: 401 })
+    expect(connection.admit(fakeRequest({
+      host: 'harness.example',
+      cookie: await browserCookie(ctx, 'harness.example'),
+    }))).toHaveProperty('peer')
+    await dispose()
+  })
+
+  it('provides a disposable dedicated RPC channel', async () => {
     const ctx = new Context()
     const routes: WebRoute[] = []
-    ctx.provide('webServer', fakeHttpServer(routes, []) as WebServer)
-    const fiber = ctx.plugin({ inject: [...inject], apply })
+    provideBrowserCredentials(ctx)
+    ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
+    const fiber = await mountConnection(ctx)
     await fiber.await()
-    expect(routes).toHaveLength(1)
+    expect(routes).toHaveLength(2)
     expect(routes[0]).toMatchObject({ kind: 'prefix', path: API_PATH })
 
     const connection = ctx.get('connection') as HostConnectionHandle
@@ -233,18 +535,21 @@ describe('connection node half', () => {
     const remove = connection.rpc.handle('/rpc', async (endpoint, payload) => {
       calls.push({ endpoint, payload })
       return { ok: true, value: { accepted: true } }
-    }, { authority: 'trusted-host' })
+    })
     const route = routes.find(candidate => candidate.path === '/rpc')
     expect(route).toBeDefined()
 
     const request: ClientRequest = {
       type: 'client-request',
-      rpcId: RpcId('rpc-dedicated'),
+      rpcId: brandString<RpcId>('rpc-dedicated'),
       method: 'goals/create',
       payload: { args: { agentId: 'agent-1' } },
     }
     const result = fakeResponse()
-    await route!.handler(fakePost({ host: '127.0.0.1:3080' }, '/rpc/goals/create', request), result.response)
+    await route!.handler(fakePost({
+      host: '127.0.0.1:3080',
+      cookie: await browserCookie(ctx, '127.0.0.1:3080'),
+    }, '/rpc/goals/create', request), result.response)
     expect(result.state.status).toBe(200)
     expect(JSON.parse(String(result.state.body))).toEqual({
       type: 'server-response',
@@ -256,21 +561,20 @@ describe('connection node half', () => {
       payload: { args: { agentId: 'agent-1' } },
     }])
 
-    expect(() => connection.rpc.handle('/rpc', async () => ({ ok: true, value: null }), {
-      authority: 'trusted-host',
-    })).toThrow(/duplicate route/)
+    expect(() => connection.rpc.handle('/rpc', async () => ({ ok: true, value: null })))
+      .toThrow(/duplicate route/)
     await remove()
-    expect(routes.map(candidate => candidate.path)).toEqual([API_PATH])
+    expect(routes.map(candidate => candidate.path)).toEqual([API_PATH, '/connect'])
     await fiber.dispose()
     expect(routes).toHaveLength(0)
   })
 
-  it('dispatches claimed /api endpoints before the API Proxy fallback and withdraws the claim', async () => {
+  it('dispatches claimed /api endpoints and withdraws the claim', async () => {
     const ctx = new Context()
     const routes: WebRoute[] = []
-    ctx.provide('webServer', fakeHttpServer(routes, []) as WebServer)
-    ctx.provide('apiProxy', {} as unknown as ApiProxy)
-    const fiber = ctx.plugin({ inject: [...inject], apply }, { trustedHosts: ['harness.example'] })
+    provideBrowserCredentials(ctx)
+    ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
+    const fiber = await mountConnection(ctx, { trustedHosts: ['harness.example'] })
     await fiber.await()
     const connection = ctx.get('connection') as HostConnectionHandle
     const calls: unknown[] = []
@@ -281,30 +585,30 @@ describe('connection node half', () => {
         calls.push({ endpoint, payload })
         return { ok: true, value: { accepted: true } }
       },
-      { authority: 'trusted-host' },
     )
     expect(() => connection.rpc.intercept(
       '/api',
       () => true,
       async () => ({ ok: true, value: null }),
-      { authority: 'trusted-host' },
     )).toThrow('already has an interceptor')
     expect(() => connection.rpc.intercept(
       '/rpc' as '/api',
       () => true,
       async () => ({ ok: true, value: null }),
-      { authority: 'trusted-host' },
     )).toThrow('invalid shared RPC channel')
     const route = routes.find(candidate => candidate.path === API_PATH)!
     const request: ClientRequest = {
       type: 'client-request',
-      rpcId: RpcId('rpc-shared'),
+      rpcId: brandString<RpcId>('rpc-shared'),
       method: 'goals/create',
       payload: { args: { agentId: 'agent-1' } },
     }
 
     const claimed = fakeResponse()
-    await route.handler(fakePost({ host: '127.0.0.1:3080' }, '/api/goals/create', request), claimed.response)
+    const loopbackCookie = await browserCookie(ctx, '127.0.0.1:3080')
+    await route.handler(fakePost({
+      host: '127.0.0.1:3080', cookie: loopbackCookie,
+    }, '/api/goals/create', request), claimed.response)
     expect(JSON.parse(String(claimed.state.body))).toEqual({
       type: 'server-response',
       rpcId: 'rpc-shared',
@@ -321,63 +625,121 @@ describe('connection node half', () => {
     expect(calls).toHaveLength(1)
 
     const unclaimed = fakeResponse()
-    await route.handler(fakeRequest({ host: '127.0.0.1:3080' }, '/api/session.list'), unclaimed.response)
+    await route.handler(fakeRequest({
+      host: '127.0.0.1:3080', cookie: loopbackCookie,
+    }, '/api/session.list'), unclaimed.response)
     expect(unclaimed.state.status).toBe(404)
 
     await remove()
     const withdrawn = fakeResponse()
-    await route.handler(fakePost({ host: '127.0.0.1:3080' }, '/api/goals/create', request), withdrawn.response)
+    await route.handler(fakePost({
+      host: '127.0.0.1:3080', cookie: loopbackCookie,
+    }, '/api/goals/create', request), withdrawn.response)
     expect(withdrawn.state.status).toBe(404)
     expect(calls).toHaveLength(1)
 
-    const removeLoopback = connection.rpc.intercept(
+    const removeAuthenticated = connection.rpc.intercept(
       '/api',
       endpoint => endpoint === 'goals/create',
       async () => ({ ok: true, value: null }),
-      { authority: 'loopback' },
     )
-    const loopbackOnly = fakeResponse()
-    await route.handler(fakePost({ host: 'harness.example' }, '/api/goals/create', request), loopbackOnly.response)
-    expect(loopbackOnly.state.status).toBe(403)
-    await removeLoopback()
+    const declared = fakeResponse()
+    await route.handler(fakePost({
+      host: 'harness.example',
+      cookie: await browserCookie(ctx, 'harness.example'),
+    }, '/api/goals/create', request), declared.response)
+    expect(declared.state.status).toBe(200)
+    await removeAuthenticated()
     await fiber.dispose()
+  })
+
+  it('admits every trusted, authenticated request as the owner browser Peer and hands each call that Peer', async () => {
+    const { ctx, connection, routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
+    const peers: PeerScope[] = []
+    const remove = connection.rpc.intercept(
+      '/api',
+      () => true,
+      async (_endpoint, _payload, _signal, peer) => {
+        peers.push(peer)
+        return { ok: true, value: null }
+      },
+    )
+    expect(connection.admit(fakeRequest({ host: 'other.example' }))).toEqual({ rejection: 403 })
+    expect(connection.admit(fakeRequest({ host: '127.0.0.1:3080' }))).toEqual({ rejection: 401 })
+    const cookie = await browserCookie(ctx, '127.0.0.1:3080')
+    const admission = connection.admit(fakeRequest({ host: '127.0.0.1:3080', cookie }))
+    if ('rejection' in admission) throw new Error('valid token Cookie rejected')
+    const tokenPeer = admission.peer
+    expect(tokenPeer).not.toBe(connection.browserPeer)
+
+    const route = routes.find(candidate => candidate.path === API_PATH)!
+    const request: ClientRequest = {
+      type: 'client-request',
+      rpcId: brandString<RpcId>('rpc-peer'),
+      method: 'goals/create',
+      payload: { args: {} },
+    }
+    const answered = fakeResponse()
+    await route.handler(fakePost({ host: '127.0.0.1:3080', cookie }, '/api/goals/create', request), answered.response)
+    expect(JSON.parse(String(answered.state.body))).toMatchObject({ result: { ok: true, value: null } })
+    // A shell-owned carrier dispatches the shared handler without the bridge and speaks for the browser Peer too.
+    const direct = await connection.createSharedFetchHandler('/api').fetch(new Request('http://127.0.0.1:3080/api/goals/create', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+    }), connection.browserPeer)
+    expect(direct.status).toBe(200)
+    expect(peers).toEqual([tokenPeer, connection.browserPeer])
+    expect(connection.browserPeer.principal).toEqual({ kind: 'owner' })
+
+    // Racing disposals share one completion, and the scope goes with the Connection.
+    await Promise.all([connection.browserPeer.dispose(), connection.browserPeer.dispose()])
+    await remove()
+    await dispose()
   })
 
   it('applies the configured trust fence and JSON envelope checks to generic channels', async () => {
     const ctx = new Context()
     const routes: WebRoute[] = []
-    ctx.provide('webServer', fakeHttpServer(routes, []) as WebServer)
-    const fiber = ctx.plugin({ inject: [...inject], apply }, { trustedHosts: ['harness.example'] })
+    provideBrowserCredentials(ctx)
+    ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
+    const fiber = await mountConnection(ctx, { trustedHosts: ['harness.example'] })
     await fiber.await()
     const connection = ctx.get('connection') as HostConnectionHandle
     const remove = connection.rpc.handle('/rpc', async (endpoint) => {
       if (endpoint === 'fail') throw new Error('handler broke')
       return { ok: true, value: null }
-    }, {
-      authority: 'trusted-host',
     })
     const route = routes.find(candidate => candidate.path === '/rpc')!
+    const harnessHeaders = {
+      host: 'harness.example',
+      cookie: await browserCookie(ctx, 'harness.example'),
+    }
 
     const denied = fakeResponse()
     await route.handler(fakePost({ host: 'other.example' }, '/rpc/goals/create', {}), denied.response)
     expect(denied.state).toMatchObject({ status: 403, body: 'forbidden' })
 
+    const unauthenticated = fakeResponse()
+    await route.handler(fakePost({ host: 'harness.example' }, '/rpc/goals/create', {}), unauthenticated.response)
+    expect(unauthenticated.state).toMatchObject({ status: 401, body: 'unauthorized' })
+
     const methodMismatch = fakeResponse()
-    await route.handler(fakePost({ host: 'harness.example' }, '/rpc/goals/create', {
+    await route.handler(fakePost(harnessHeaders, '/rpc/goals/create', {
       type: 'client-request', rpcId: 'rpc-bad', method: 'other', payload: {},
     }), methodMismatch.response)
     expect(JSON.parse(String(methodMismatch.state.body))).toMatchObject({
       rpcId: 'rpc-bad',
-      result: { ok: false, error: { code: 'bad-request' } },
+      result: { ok: false, error: { code: 'gateway/bad-request' } },
     })
 
     for (const [request, status] of [
-      [fakeRequest({ host: 'harness.example' }, '/rpc/goals/create'), 404],
-      [fakePost({ host: 'harness.example' }, '/outside/goals/create', {}), 404],
-      [fakePost({ host: 'harness.example' }, '/rpc/goals//create', {}), 404],
-      [fakeRawPost({ host: 'harness.example' }, '/rpc/goals/create', '{}'), 415],
-      [fakeRawPost({ host: 'harness.example', 'content-type': 'text/plain' }, '/rpc/goals/create', '{}'), 415],
-      [fakeRawPost({ host: 'harness.example', 'content-type': 'application/json; charset=utf-8' }, '/rpc/goals/create', '{'), 400],
+      [fakeRequest(harnessHeaders, '/rpc/goals/create'), 404],
+      [fakePost(harnessHeaders, '/outside/goals/create', {}), 404],
+      [fakePost(harnessHeaders, '/rpc/goals//create', {}), 404],
+      [fakeRawPost(harnessHeaders, '/rpc/goals/create', '{}'), 415],
+      [fakeRawPost({ ...harnessHeaders, 'content-type': 'text/plain' }, '/rpc/goals/create', '{}'), 415],
+      [fakeRawPost({ ...harnessHeaders, 'content-type': 'application/json; charset=utf-8' }, '/rpc/goals/create', '{'), 400],
     ] as const) {
       const response = fakeResponse()
       await route.handler(request, response.response)
@@ -390,38 +752,245 @@ describe('connection node half', () => {
       [null, 'invalid-request'],
     ] as const) {
       const response = fakeResponse()
-      await route.handler(fakePost({ host: 'harness.example' }, '/rpc/goals/create', body), response.response)
+      await route.handler(fakePost(harnessHeaders, '/rpc/goals/create', body), response.response)
       expect(JSON.parse(String(response.state.body))).toMatchObject({
         rpcId,
-        result: { ok: false, error: { code: 'bad-request' } },
+        result: { ok: false, error: { code: 'gateway/bad-request' } },
       })
     }
 
     const failed = fakeResponse()
-    await route.handler(fakePost({ host: 'harness.example' }, '/rpc/fail', {
+    await route.handler(fakePost(harnessHeaders, '/rpc/fail', {
       type: 'client-request', rpcId: 'rpc-fail', method: 'fail', payload: {},
     }), failed.response)
     expect(failed.state).toMatchObject({ status: 500, body: 'handler failure: Error: handler broke' })
 
-    expect(() => connection.rpc.handle('/api', async () => ({ ok: true, value: null }), {
-      authority: 'loopback',
-    })).toThrow('invalid or reserved RPC channel')
-    expect(() => connection.rpc.handle('api3', async () => ({ ok: true, value: null }), {
-      authority: 'loopback',
-    })).toThrow('invalid or reserved RPC channel')
-
-    const removeLoopback = connection.rpc.handle('/loopback', async () => ({ ok: true, value: null }), {
-      authority: 'loopback',
-    })
-    const loopbackRoute = routes.find(candidate => candidate.path === '/loopback')!
-    const publicResponse = fakeResponse()
-    await loopbackRoute.handler(fakePost({ host: 'harness.example' }, '/loopback/read', {
-      type: 'client-request', rpcId: 'rpc-public', method: 'read', payload: {},
-    }), publicResponse.response)
-    expect(publicResponse.state.status).toBe(403)
-    await removeLoopback()
+    expect(() => connection.rpc.handle('/api', async () => ({ ok: true, value: null })))
+      .toThrow('invalid or reserved RPC channel')
+    expect(() => connection.rpc.handle('api3', async () => ({ ok: true, value: null })))
+      .toThrow('invalid or reserved RPC channel')
     await remove()
     await fiber.dispose()
+  })
+})
+
+describe('operator-scoped connect', () => {
+  async function connect(
+    host: Awaited<ReturnType<typeof mounted>>,
+    query = '',
+    headers: Record<string, string> = {},
+  ): Promise<{ cookie: string; state: ReturnType<typeof fakeResponse>['state'] }> {
+    const token = (await loginUrl(host.ctx, 'http://localhost')).search
+    const response = fakeResponse()
+    await host.routes.find(route => route.path === '/connect')!.handler(
+      fakeRequest({ host: 'localhost', ...headers }, `/connect${token}${query}`), response.response,
+    )
+    return { cookie: response.state.headers?.['set-cookie']?.split(';', 1)[0] ?? '', state: response.state }
+  }
+
+  function admitted(connection: HostConnectionHandle, cookie: string): PeerScope {
+    const admission = connection.admit(fakeRequest({ host: 'localhost', cookie }))
+    if ('rejection' in admission) throw new Error(`operator refused: ${admission.rejection}`)
+    return admission.peer
+  }
+
+  it('defaults API callers to none regardless of Accept and honors explicit declarations', async () => {
+    const host = await mounted()
+    try {
+      for (const [query, headers, interactions, status, location] of [
+        ['', {}, 'none', 302, './api/remote.mux'],
+        ['&interactions=none', {}, 'none', 302, './api/remote.mux'],
+        ['&interactions=answer', {}, 'answer', 302, './api/remote.mux'],
+        ['', { accept: 'text/html,application/xhtml+xml' }, 'none', 302, './api/remote.mux'],
+        ['&interactions=answer', { accept: 'text/html' }, 'answer', 302, './api/remote.mux'],
+      ] as const) {
+        const result = await connect(host, query, headers)
+        expect(result.state).toMatchObject({ status, headers: { location, 'cache-control': 'no-store' } })
+        expect(admitted(host.connection, result.cookie).interactions).toBe(interactions)
+      }
+      const rootCookie = await browserCookie(host.ctx, 'localhost')
+      expect(admitted(host.connection, rootCookie).interactions).toBe('answer')
+    } finally { await host.dispose() }
+  })
+
+  it('keeps all browser cookies on the shared operator and creates independent API operators', async () => {
+    const host = await mounted()
+    try {
+      const cookie = await browserCookie(host.ctx, 'localhost')
+      const browserPeer = admitted(host.connection, cookie)
+      expect(browserPeer).not.toBe(host.connection.browserPeer)
+      expect(admitted(host.connection, await browserCookie(host.ctx, 'localhost'))).toBe(browserPeer)
+      const api = await connect(host, '', { cookie })
+      expect(admitted(host.connection, api.cookie)).not.toBe(browserPeer)
+      const second = await connect(host, '', { cookie: api.cookie })
+      expect(admitted(host.connection, second.cookie)).not.toBe(admitted(host.connection, api.cookie))
+      expect(host.ctx.connection.authentication.authenticate({ headers: { host: 'localhost', cookie: api.cookie } }))
+        .toEqual({ peer: admitted(host.connection, api.cookie) })
+    } finally { await host.dispose() }
+  })
+
+  it('refuses invalid declarations, authentication, and untrusted connect requests without a cookie', async () => {
+    const host = await mounted()
+    try {
+      for (const query of ['&interactions=observe', '&interactions=', '&interactions=none&interactions=answer']) {
+        const result = await connect(host, query)
+        expect(result.state.status).toBe(400)
+        expect(result.cookie).toBe('')
+      }
+      for (const headers of [{ host: 'untrusted.example' }, { origin: 'http://untrusted.example' }]) {
+        expect((await connect(host, '', headers)).state.status).toBe(403)
+      }
+      const route = host.routes.find(route => route.path === '/connect')!
+      for (const request of [
+        fakeRequest({ host: 'localhost' }, '/connect?token=invalid'),
+        fakePost({ host: 'localhost' }, '/connect', {}),
+      ]) {
+        const response = fakeResponse()
+        await route.handler(request, response.response)
+        expect(response.state.status).toBe(401)
+        expect(response.state.headers?.['set-cookie']).toBeUndefined()
+      }
+    } finally { await host.dispose() }
+  })
+
+  it('does not create an API credential for a cancelled connect request', async () => {
+    const host = await mounted()
+    try {
+      const cancellation = new AbortController()
+      cancellation.abort()
+      const request = fakeRequest({ host: 'localhost' }, (await loginUrl(host.ctx, 'http://localhost/connect')).href)
+      Object.assign(request, { signal: cancellation.signal })
+      const response = fakeResponse()
+      await host.routes.find(route => route.path === '/connect')!.handler(request, response.response)
+      expect(response.state).toEqual({})
+      expect(response.response.writableEnded).toBe(false)
+    } finally { await host.dispose() }
+  })
+
+  it('refuses a captured connect request after the owning fiber is disposed', async () => {
+    const host = await mounted()
+    try {
+      const route = host.routes.find(candidate => candidate.path === '/connect')!
+      const request = fakeRequest({ host: 'localhost' }, (await loginUrl(host.ctx, 'http://localhost/connect')).href)
+      await host.dispose()
+      const response = fakeResponse()
+
+      await route.handler(request, response.response)
+
+      expect(response.state).toEqual({ status: 401, body: 'unauthorized' })
+      expect(response.response.writableEnded).toBe(true)
+    } finally { await host.dispose() }
+  })
+
+  it('dispatches HTTP before a socket and lets an admitted call finish after socket release', async () => {
+    const host = await mounted()
+    const finish = Promise.withResolvers<undefined>()
+    const started = Promise.withResolvers<AbortSignal>()
+    try {
+      const first = await connect(host)
+      const second = await connect(host)
+      const peer = admitted(host.connection, first.cookie)
+      expect(admitted(host.connection, second.cookie).id).not.toBe(peer.id)
+      host.connection.rpc.intercept('/api', () => true, async (_endpoint, _payload, signal, caller) => {
+        expect(caller).toBe(peer)
+        if (_endpoint === 'fixture/held') {
+          started.resolve(signal)
+          await finish.promise
+        }
+        return { ok: true, value: { id: caller.id } }
+      })
+      const api = host.routes.find(route => route.path === '/api')!
+      const post = (method: string): IncomingMessage => fakePost({ host: 'localhost', cookie: first.cookie }, `/api/${method}`, {
+        type: 'client-request', rpcId: 'connect-test', method, payload: {},
+      })
+      const beforeSocket = fakeResponse()
+      await api.handler(post('fixture/now'), beforeSocket.response)
+      expect(JSON.parse(String(beforeSocket.state.body))).toMatchObject({ result: { ok: true, value: { id: peer.id } } })
+
+      const pendingResponse = fakeResponse()
+      const pending = api.handler(post('fixture/held'), pendingResponse.response)
+      const signal = await started.promise
+      const socket = new PassThrough()
+      const closed = once(socket, 'close')
+      const accepted = vi.fn(async () => {})
+      await host.ctx.waterfall('webserver/upgrade', fakeRequest({ host: 'localhost', cookie: first.cookie }, '/api/remote.mux'),
+        socket, Buffer.alloc(0), peer, accepted)
+      expect(accepted).toHaveBeenCalledOnce()
+      const duplicate = new PassThrough()
+      const refused = vi.fn(async () => {})
+      await host.ctx.waterfall('webserver/upgrade', fakeRequest({ host: 'localhost', cookie: first.cookie }, '/api/remote.mux'),
+        duplicate, Buffer.alloc(0), peer, refused)
+      expect(refused).not.toHaveBeenCalled()
+      expect(Buffer.concat(await duplicate.toArray()).toString()).toContain('409 Conflict')
+      duplicate.destroy()
+      expect(admitted(host.connection, first.cookie)).toBe(peer)
+      const cleanup = vi.fn()
+      peer.ctx.effect(() => cleanup)
+      socket.emit('error', new Error('connection closed'))
+      expect(host.connection.admit(fakeRequest({ host: 'localhost', cookie: first.cookie }))).toEqual({ rejection: 401 })
+      await closed.catch(() => undefined)
+      await peer.dispose()
+      expect(cleanup).toHaveBeenCalledOnce()
+      expect(signal.aborted).toBe(false)
+      finish.resolve(undefined)
+      await pending
+      expect(pendingResponse.state.status).toBe(200)
+      const afterSocket = fakeResponse()
+      await api.handler(post('fixture/now'), afterSocket.response)
+      expect(afterSocket.state.status).toBe(401)
+      expect(host.connection.admit(fakeRequest({ host: 'localhost', cookie: first.cookie })))
+        .toEqual({ rejection: 401 })
+    } finally { finish.resolve(undefined); await host.dispose() }
+  })
+
+  it('retains unused operators for arbitrary elapsed time but rejects expired cookies', async () => {
+    const host = await mounted({ cookieMaxAgeDays: 36_500 })
+    vi.useFakeTimers()
+    try {
+      const { cookie } = await connect(host)
+      const peer = admitted(host.connection, cookie)
+      await vi.advanceTimersByTimeAsync(10 * 365 * 86_400_000)
+      expect(admitted(host.connection, cookie)).toBe(peer)
+      const disposed = vi.fn()
+      peer.ctx.effect(() => disposed)
+      await vi.advanceTimersByTimeAsync(100 * 365 * 86_400_000)
+      expect(host.connection.admit(fakeRequest({ host: 'localhost', cookie }))).toEqual({ rejection: 401 })
+      expect(disposed).not.toHaveBeenCalled()
+      await host.dispose()
+      expect(disposed).toHaveBeenCalledOnce()
+    } finally { vi.useRealTimers(); await host.dispose() }
+  })
+
+  it('preserves browser tabs and restart recovery without resurrecting API operators', async () => {
+    const host = await mounted()
+    const browser = { cookie: await browserCookie(host.ctx, 'localhost') }
+    const api = await connect(host)
+    const browserPeer = admitted(host.connection, browser.cookie)
+    try {
+      const request = fakeRequest({ host: 'localhost', cookie: browser.cookie }, '/api/remote.mux')
+      const one = new PassThrough()
+      const two = new PassThrough()
+      const proceed = vi.fn(async () => {})
+      await host.ctx.waterfall('webserver/upgrade', request, one, Buffer.alloc(0), browserPeer, proceed)
+      await host.ctx.waterfall('webserver/upgrade', request, two, Buffer.alloc(0), browserPeer, proceed)
+      expect(proceed).toHaveBeenCalledTimes(2)
+      one.destroy()
+      two.destroy()
+      expect(admitted(host.connection, browser.cookie)).toBe(browserPeer)
+      expect(host.ctx.connection.authentication.authenticate({ headers: { host: 'localhost', cookie: browser.cookie } }))
+        .toEqual({ peer: browserPeer })
+      const cleanup = vi.fn()
+      browserPeer.ctx.effect(() => cleanup)
+      await host.dispose()
+      expect(cleanup).toHaveBeenCalledOnce()
+      expect(host.connection.admit(request)).toEqual({ rejection: 401 })
+      const restarted = await mounted(undefined, 'http:', host.ctx.credentials)
+      try {
+        expect(admitted(restarted.connection, browser.cookie)).not.toBe(restarted.connection.browserPeer)
+        expect(admitted(restarted.connection, browser.cookie)).not.toBe(browserPeer)
+        expect(restarted.connection.admit(fakeRequest({ host: 'localhost', cookie: api.cookie }))).toEqual({ rejection: 401 })
+      } finally { await restarted.dispose() }
+    } finally { await host.dispose() }
   })
 })
 
@@ -445,10 +1014,16 @@ describe('connection node half over a real HTTP server', () => {
   }
 
   /** One real request; `host` spoofs the authority the way a LAN client's browser would send it. */
-  function call(port: number, method: string, host: string): Promise<number> {
+  function call(port: number, method: string, host: string, cookie?: string): Promise<number> {
     return new Promise((resolve, reject) => {
       const request = httpRequest(
-        { host: '127.0.0.1', port, path: `${API_PATH}/${method}`, method: 'GET', headers: { host } },
+        {
+          host: '127.0.0.1',
+          port,
+          path: `${API_PATH}/${method}`,
+          method: 'GET',
+          headers: { host, ...cookie === undefined ? {} : { cookie } },
+        },
         (response) => {
           response.resume()
           response.on('end', () => { resolve(response.statusCode ?? 0) })
@@ -459,40 +1034,36 @@ describe('connection node half over a real HTTP server', () => {
     })
   }
 
-  it('answers a declared LAN authority with 403 on every configuration method, over real HTTP', async () => {
-    // The fence's input is a real IncomingMessage parsed by Node from the
-    // wire, not a hand-assembled object: the Host header a LAN browser sends
-    // is exactly what decides loopback-only here, so the boundary is asserted
-    // against the parse the server actually performs.
-    const { routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
+  it('requires authentication uniformly over a real HTTP request', async () => {
+    // A real IncomingMessage pins the exploit boundary: a client-controlled
+    // Host naming loopback passes the rebinding fence but never authenticates.
+    const { ctx, routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
     const { port, close } = await serve(routes)
     try {
-      // Reads are as privileged as writes: describe returns the exposed
-      // configuration, and credentials.describe probes arbitrary env-var names.
-      for (const method of [
-        'settings.describe', 'settings.openDocument', 'settings.update', 'settings.replace', 'settings.mutate',
-        'credentials.describe', 'credentials.set', 'credentials.unset',
-        'host.pickDirectory', 'host.openPath',
-        // Carries a draft credential and turns the host into a fetcher for a
-        // URL the caller picked: an anonymous LAN caller must not reach it.
-        'llm.discoverModels',
-        'agentPreset.read', 'agentPreset.copy', 'agentPreset.openDocument', 'agentPreset.remove',
-      ]) {
-        expect([method, await call(port, method, 'harness.example')]).toEqual([method, 403])
+      const methods = [
+        'settings/openSettingsDocument',
+        'session/openWorkspacePath',
+        'llm/discoverModels', 'skills/list',
+        'agentPresets/list',
+        'llm/listProviders', 'session/modelCatalog',
+      ]
+      for (const method of methods) {
+        expect([method, await call(port, method, 'localhost')]).toEqual([method, 401])
+        expect([method, await call(port, method, 'harness.example')]).toEqual([method, 401])
       }
-      // The model catalog stays reachable for the same authority: a LAN
-      // client's model picker needs it, and it carries no key or endpoint
-      // state (404 is the empty proxy's carrier answer — the fence passed).
-      // `agentPreset.list` joins the model catalog for the same reason: ids and
-      // trust only, and a LAN client's preset picker needs it. `select` is
-      // reachable too: `session.create` already takes an `agentPreset`, and the
-      // deployment's own default already carries bash, so pinning the switch
-      // would be a fence beside an open gate.
-      for (const method of ['llm.providers', 'llm.models', 'agentPreset.list', 'agentPreset.select']) {
-        expect([method, await call(port, method, 'harness.example')]).toEqual([method, 404])
+      expect(await call(port, 'settings/openSettingsDocument', 'other.example')).toBe(403)
+
+      const declaredCookie = await browserCookie(ctx, 'harness.example')
+      for (const method of methods) {
+        expect([method, await call(port, method, 'harness.example', declaredCookie)]).toEqual([method, 404])
       }
-      // Loopback reaches everything, configuration included.
-      expect(await call(port, 'settings.describe', `127.0.0.1:${String(port)}`)).toBe(404)
+      const loopbackAuthority = `127.0.0.1:${String(port)}`
+      expect(await call(
+        port,
+        'settings/openSettingsDocument',
+        loopbackAuthority,
+        await browserCookie(ctx, loopbackAuthority),
+      )).toBe(404)
     } finally {
       await close()
       await dispose()
