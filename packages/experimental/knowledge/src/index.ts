@@ -1,7 +1,7 @@
-/** Experimental Service Definition for read-only external knowledge retrieval. @module @deepseek-ai/dsh-experimental-knowledge */
+/** Experimental Service Definition for read-only external knowledge retrieval. @module @deepseek-ai/dsh-knowledge */
 
 import { Context, Service } from '@deepseek-ai/cordis'
-import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { KnowledgeSearchRequest, KnowledgeSearchResult } from './types.ts'
 
 export type * from './types.ts'
@@ -16,7 +16,6 @@ declare module '@deepseek-ai/cordis' {
 /** Stable caller-visible failure categories for knowledge retrieval. */
 export type KnowledgeErrorCode =
   | 'KNOWLEDGE_INVALID_REQUEST'
-  | 'KNOWLEDGE_STRATEGY_NOT_ALLOWED'
   | 'KNOWLEDGE_CANCELLED'
   | 'KNOWLEDGE_SEARCH_FAILED'
 

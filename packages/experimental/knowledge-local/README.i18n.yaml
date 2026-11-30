@@ -1,6 +1,46 @@
-# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
-# side as of the last confirmed-consistent state. Both languages carry equal authority;
-# after editing either side, bring the other along and re-record with:
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/experimental/knowledge-local/README.md
-README.md: d5fb4b4f08a03cf6c478451b1f85a2773a0eb341
-README.zh.md: 88df4e18456abbdb3d1bcbf5f3493de826250136
+/:
+  en: 177b90712580acda
+  zh: 9df2601ec292deb6
+/deepseek-ai-dsh-knowledge-local:
+  en: 668ca375fe45b7ce
+  zh: 7c37222bb2486c73
+/deepseek-ai-dsh-knowledge-local/summary:
+  en: 407f94b71ee53aed
+  zh: da804770a896bb6f
+/deepseek-ai-dsh-knowledge-local/table-of-contents:
+  en: 5c23d930d6b484df
+  zh: 0855e16b31b5b4b0
+/deepseek-ai-dsh-knowledge-local/quick-start:
+  en: 9535b10be9abb7a8
+  zh: 37665fe48339b410
+/deepseek-ai-dsh-knowledge-local/quick-start/1-prepare-local-models:
+  en: 2d95a63ec6ff680b
+  zh: d5ed1bf9d288e6a3
+/deepseek-ai-dsh-knowledge-local/quick-start/2-create-a-generic-jsonl-corpus:
+  en: 329879d693b9f451
+  zh: e74d56aaa9e52533
+/deepseek-ai-dsh-knowledge-local/quick-start/3-build-and-verify-an-index:
+  en: bbb1cf0c4feec37a
+  zh: 1b63589813f27588
+/deepseek-ai-dsh-knowledge-local/quick-start/4-mount-the-provider:
+  en: ee9d23688ac97c33
+  zh: 7ef39e9ee9689d69
+/deepseek-ai-dsh-knowledge-local/runtime-behavior:
+  en: ec3c15e648e7e8bf
+  zh: 850ce9ab4cd932d4
+/deepseek-ai-dsh-knowledge-local/model-experience:
+  en: e554f0cba8231c8b
+  zh: 091f9ed178c1d24e
+/deepseek-ai-dsh-knowledge-local/model-experience/kv-cache-effect:
+  en: 38ac27af63b7a55e
+  zh: 922eb14d5be62081
+/deepseek-ai-dsh-knowledge-local/known-limitations-and-deferred-work:
+  en: 2cfcf03bc927cc79
+  zh: aac4f37d4aff97a7
+/deepseek-ai-dsh-knowledge-local/known-limitations-and-deferred-work/dev-note:
+  en: 1696bc003b4937a5
+  zh: d49acea4a47f05f2

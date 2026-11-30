@@ -30,13 +30,14 @@ import {
   type RerankerBackend,
   type RerankerInferenceOptions,
 } from '../src/reranker.ts'
-import { KnowledgeChunkId, KnowledgeDocumentId, type KnowledgeHit } from '@deepseek-ai/dsh-experimental-knowledge'
+import { KnowledgeChunkId, KnowledgeDocumentId, type KnowledgeHit } from '@deepseek-ai/dsh-knowledge'
 
 const chunks: KnowledgeHit[] = [
   {
     documentId: KnowledgeDocumentId('doc-a'),
     chunkId: KnowledgeChunkId('chunk-a'),
     title: 'Alpha',
+    sectionPath: 'Guide > First',
     text: 'first body',
     score: 0,
   },
@@ -89,12 +90,10 @@ describe('Reranker', () => {
     expect(calls).toEqual([
       {
         queries: ['claim', 'claim'],
-        documents: ['Alpha\nfirst body', 'second body'],
+        documents: ['Alpha\nGuide > First\nfirst body', 'second body'],
         options: {
           padding: true,
           truncation: true,
-          truncationStrategy: 'longest_first',
-          truncationSide: 'right',
           maxLength: 37,
         },
       },
@@ -104,8 +103,6 @@ describe('Reranker', () => {
         options: {
           padding: true,
           truncation: true,
-          truncationStrategy: 'longest_first',
-          truncationSide: 'right',
           maxLength: 37,
         },
       },
@@ -223,7 +220,7 @@ describe('Reranker', () => {
       .resolves.toEqual([{ ordinal: 0, score: 0.75 }])
     expect(transformerMocks.tokenizer.padding_side).toBe('right')
     expect(transformerMocks.tokenizer).toHaveBeenCalledWith(['query'], {
-      text_pair: ['Alpha\nfirst body'],
+      text_pair: ['Alpha\nGuide > First\nfirst body'],
       padding: true,
       truncation: true,
       max_length: 64,

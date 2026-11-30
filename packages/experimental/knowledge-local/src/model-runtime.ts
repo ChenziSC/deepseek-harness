@@ -4,7 +4,7 @@ import type { PreTrainedTokenizer } from '@huggingface/transformers'
 import { DENSE_DIMENSIONS, validateDenseVectors } from './dense.ts'
 import { BGE_M3_MODEL_ID, BGE_M3_REVISION } from './tokenizer.ts'
 
-/** Query instruction required by `bge-small-en-v1.5`. */
+/** Optional query prefix prepended to each Dense query; empty for BGE-M3. */
 export const BGE_QUERY_PREFIX = ''
 /** Fixed quantized ONNX data type used by the first Dense experiment. */
 export const BGE_DENSE_DTYPE = 'q8'

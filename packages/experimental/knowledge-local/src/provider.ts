@@ -7,7 +7,7 @@ import Knowledge, {
   type KnowledgeHit,
   type KnowledgeSearchRequest,
   type KnowledgeSearchResult,
-} from '@deepseek-ai/dsh-experimental-knowledge'
+} from '@deepseek-ai/dsh-knowledge'
 import { resolveConfig, type LocalKnowledgeConfig, type ResolvedConfig } from './config.ts'
 import { searchDense } from './dense.ts'
 import { searchHybrid } from './hybrid.ts'
@@ -75,6 +75,8 @@ export class LocalKnowledgeProvider extends Knowledge {
   private hnswPromise: Promise<HnswIndex> | undefined
   private reranker: Reranker | undefined
   private rerankerPromise: Promise<Reranker> | undefined
+  private readonly shutdown = new AbortController()
+  private readonly activeInference = new Set<Promise<unknown>>()
   private closed = false
 
   constructor(ctx: Context, config: LocalKnowledgeConfig) {
@@ -89,6 +91,8 @@ export class LocalKnowledgeProvider extends Knowledge {
     }
     ctx.effect(() => async () => {
       this.closed = true
+      this.shutdown.abort()
+      await Promise.allSettled([...this.activeInference])
       const index = this.index
       this.index = undefined
       this.denseVectors = undefined
@@ -264,6 +268,9 @@ export class LocalKnowledgeProvider extends Knowledge {
   async search(request: KnowledgeSearchRequest, signal?: AbortSignal): Promise<KnowledgeSearchResult> {
     if (this.closed) throw new KnowledgeError('Knowledge provider is closed.', 'KNOWLEDGE_SEARCH_FAILED')
     throwIfCancelled(signal)
+    const effectiveSignal = signal === undefined
+      ? this.shutdown.signal
+      : AbortSignal.any([signal, this.shutdown.signal])
     const query = request.query.trim()
     if (query.length === 0 || !Number.isSafeInteger(request.maxResults) || request.maxResults < 1) {
       throw new KnowledgeError('Knowledge search requires a non-empty query and positive result limit.', 'KNOWLEDGE_INVALID_REQUEST')
@@ -283,35 +290,33 @@ export class LocalKnowledgeProvider extends Knowledge {
     /* v8 ignore next -- Cordis publishes the service only after Service.init completes. */
     if (index === undefined) throw new KnowledgeError('Knowledge index is not ready.', 'KNOWLEDGE_SEARCH_FAILED')
     try {
-      const plan = resolveKnowledgeSearchStrategy(query, request.strategy, this.config, {
+      const plan = resolveKnowledgeSearchStrategy(query, this.config, {
         autoDenseIndex: index.manifest.dense?.autoDenseIndex ?? 'exact',
         availableDenseIndexes: [
           ...(index.dense === undefined ? [] : ['exact' as const]),
           ...(index.hnsw === undefined ? [] : ['hnsw' as const]),
         ],
       })
-      const eligibility = index.sqlite.eligibleOrdinals(asOfMs, index.manifest.corpus.chunkCount)
       const searchBm25Candidates = () => index.sqlite.searchBm25(query, this.config.candidateCount, asOfMs)
       const matches = plan.retrieval === 'bm25'
         ? searchBm25Candidates()
         : plan.retrieval === 'dense'
-          ? await this.searchDense(index, query, plan.denseIndex as 'exact' | 'hnsw', eligibility, signal)
+          ? await this.searchDense(index, query, plan.denseIndex as 'exact' | 'hnsw', asOfMs, signal, effectiveSignal)
           : await searchHybrid(
             searchBm25Candidates,
-            () => this.searchDense(index, query, plan.denseIndex as 'exact' | 'hnsw', eligibility, signal),
+            () => this.searchDense(index, query, plan.denseIndex as 'exact' | 'hnsw', asOfMs, signal, effectiveSignal),
             undefined,
             this.config.rrfK,
             this.config.candidateCount,
           )
-      if (matches.some(match => eligibility.mask[match.ordinal] !== 1)) {
-        throw new TypeError('knowledge-local: retrieval returned an ineligible document')
-      }
+      this.assertOpen(signal)
       const rerank = shouldRerank(plan.rerank, matches, this.config.adaptiveRerankMinScoreGapRatio)
       const finalMatches = rerank
-        ? await this.rerank(query, matches, index, signal)
+        ? await this.rerank(query, matches, index, signal, effectiveSignal)
         : matches
+      this.assertOpen(signal)
       const selected = finalMatches.slice(0, request.maxResults)
-      if (selected.some(match => eligibility.mask[match.ordinal] !== 1)) {
+      if (index.sqlite.hasValidityBounds && selected.some(match => !index.sqlite.isOrdinalEligible(match.ordinal, asOfMs))) {
         throw new TypeError('knowledge-local: retrieval returned an ineligible document')
       }
       const chunks = index.sqlite.chunks(selected.map(match => match.ordinal))
@@ -320,12 +325,20 @@ export class LocalKnowledgeProvider extends Knowledge {
         const match = selected[position] as RerankMatch
         if (this.config.adjacentChunkCount === 0) return { ...chunk, score: match.score }
         const adjacent = index.sqlite.adjacentChunks(match.ordinal)
-        const previousText = adjacent.previous === undefined || selectedChunkIds.has(adjacent.previous.chunkId)
+        const previousText = adjacent.previous === undefined
+          || selectedChunkIds.has(adjacent.previous.hit.chunkId)
+          || adjacent.previous.hit.text === chunk.text
           ? undefined
-          : trimPreviousOverlap(adjacent.previous.text, chunk.text)
-        const nextText = adjacent.next === undefined || selectedChunkIds.has(adjacent.next.chunkId)
+          : adjacent.previous.endToken > adjacent.current.startToken
+            ? trimPreviousOverlap(adjacent.previous.hit.text, chunk.text)
+            : adjacent.previous.hit.text
+        const nextText = adjacent.next === undefined
+          || selectedChunkIds.has(adjacent.next.hit.chunkId)
+          || adjacent.next.hit.text === chunk.text
           ? undefined
-          : trimNextOverlap(chunk.text, adjacent.next.text)
+          : adjacent.current.endToken > adjacent.next.startToken
+            ? trimNextOverlap(chunk.text, adjacent.next.hit.text)
+            : adjacent.next.hit.text
         return {
           ...chunk,
           ...(previousText === undefined ? {} : { previousText }),
@@ -333,16 +346,23 @@ export class LocalKnowledgeProvider extends Knowledge {
           score: match.score,
         }
       })
-      const strategy = {
-        retrieval: plan.retrieval,
-        ...(plan.denseIndex === undefined ? {} : { denseIndex: plan.denseIndex }),
-        rerank,
-      }
-      return { hits, strategy }
+      return { hits }
     } catch (error) {
       if (error instanceof KnowledgeError) throw error
       throw new KnowledgeError('Knowledge search failed.', 'KNOWLEDGE_SEARCH_FAILED', { cause: error })
     }
+  }
+
+  private assertOpen(signal: AbortSignal | undefined): void {
+    if (this.closed) throw new KnowledgeError('Knowledge provider is closed.', 'KNOWLEDGE_SEARCH_FAILED')
+    throwIfCancelled(signal)
+  }
+
+  private trackInference<T>(operation: Promise<T>): Promise<T> {
+    this.activeInference.add(operation)
+    return operation.finally(() => {
+      this.activeInference.delete(operation)
+    })
   }
 
   private async rerank(
@@ -350,15 +370,20 @@ export class LocalKnowledgeProvider extends Knowledge {
     matches: readonly RerankMatch[],
     index: LoadedKnowledgeIndex,
     signal: AbortSignal | undefined,
+    effectiveSignal: AbortSignal,
   ): Promise<RerankMatch[]> {
-    throwIfCancelled(signal)
+    this.assertOpen(signal)
     const reranker = await this.getReranker()
-    throwIfCancelled(signal)
+    this.assertOpen(signal)
     const candidates = matches.slice(0, this.config.rerankerCandidateCount)
     const chunks = index.sqlite.chunks(candidates.map(match => match.ordinal))
     const byOrdinal = new Map(candidates.map((match, position) => [match.ordinal, chunks[position] as KnowledgeSearchResult['hits'][number]]))
+    const reranked = await this.trackInference(
+      reranker.rerank(query, candidates, byOrdinal, this.config.rerankerBatchSize, effectiveSignal),
+    )
+    this.assertOpen(signal)
     return [
-      ...await reranker.rerank(query, candidates, byOrdinal, this.config.rerankerBatchSize, signal),
+      ...reranked,
       ...matches.slice(candidates.length),
     ]
   }
@@ -367,37 +392,38 @@ export class LocalKnowledgeProvider extends Knowledge {
     index: LoadedKnowledgeIndex,
     query: string,
     denseIndex: 'exact' | 'hnsw',
-    eligibility: { readonly mask: Uint8Array; readonly count: number },
+    asOfMs: number,
     signal: AbortSignal | undefined,
+    effectiveSignal: AbortSignal,
   ): Promise<Array<{ ordinal: number; score: number }>> {
     const dense = index.manifest.dense
     /* v8 ignore next -- activation verifies a Dense payload for every Dense-capable mode. */
     if (dense === undefined) throw new KnowledgeError('Knowledge index does not contain Dense embeddings.', 'KNOWLEDGE_SEARCH_FAILED')
-    if (eligibility.count === 0) return []
-    throwIfCancelled(signal)
+    if (index.sqlite.hasValidityBounds && !index.sqlite.hasEligibleDocuments(asOfMs)) return []
+    this.assertOpen(signal)
     const encoder = await this.getDenseEncoder()
-    throwIfCancelled(signal)
-    const queryVector = await encoder.embedQuery(query)
-    throwIfCancelled(signal)
+    this.assertOpen(signal)
+    const queryVector = await this.trackInference(encoder.embedQuery(query))
+    this.assertOpen(signal)
     if (denseIndex === 'hnsw') {
       const hnsw = await this.getHnsw(index)
-      throwIfCancelled(signal)
+      this.assertOpen(signal)
       const vectorCount = index.manifest.corpus.chunkCount
       let requested = Math.min(this.config.candidateCount, vectorCount)
       let matches: Array<{ ordinal: number; score: number }> = []
       for (;;) {
         const byOrdinal = new Map<number, { ordinal: number; score: number }>()
         for (const match of hnsw.search(queryVector, requested, vectorCount)) {
-          if (eligibility.mask[match.ordinal] !== 1) continue
+          if (index.sqlite.hasValidityBounds && !index.sqlite.isOrdinalEligible(match.ordinal, asOfMs)) continue
           const existing = byOrdinal.get(match.ordinal)
           if (existing === undefined || match.score > existing.score) byOrdinal.set(match.ordinal, match)
         }
         matches = [...byOrdinal.values()]
         if (matches.length >= this.config.candidateCount || requested === vectorCount) break
         requested = Math.min(vectorCount, requested * 2)
-        throwIfCancelled(signal)
+        this.assertOpen(signal)
       }
-      throwIfCancelled(signal)
+      this.assertOpen(signal)
       const chunks = index.sqlite.chunks(matches.map(match => match.ordinal))
       return matches
         .map((match, position) => ({ ...match, chunkId: chunks[position]?.chunkId as string }))
@@ -410,15 +436,18 @@ export class LocalKnowledgeProvider extends Knowledge {
       throw new KnowledgeError('Knowledge index does not contain Exact Dense vectors.', 'KNOWLEDGE_SEARCH_FAILED')
     }
     const vectors = await this.getDenseVectors(index)
-    throwIfCancelled(signal)
+    this.assertOpen(signal)
+    const eligibilityMask = index.sqlite.hasValidityBounds
+      ? index.sqlite.eligibleOrdinals(asOfMs, index.manifest.corpus.chunkCount).mask
+      : undefined
     return searchDense(
       vectors,
       queryVector,
       undefined,
       dense.dimensions,
       this.config.candidateCount,
-      signal,
-      eligibility.mask,
+      effectiveSignal,
+      eligibilityMask,
     )
   }
 }

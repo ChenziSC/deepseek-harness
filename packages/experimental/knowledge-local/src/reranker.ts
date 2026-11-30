@@ -1,6 +1,7 @@
 /** Fixed BGE cross-encoder reranking for local retrieval candidates. */
 
-import { KnowledgeError, type KnowledgeHit } from '@deepseek-ai/dsh-experimental-knowledge'
+import { KnowledgeError, type KnowledgeHit } from '@deepseek-ai/dsh-knowledge'
+import { retrievalText } from './retrieval-text.ts'
 
 /** Fixed reranker repository used by the first evaluation matrix. */
 export const BGE_RERANKER_MODEL_ID = 'onnx-community/bge-reranker-v2-m3-ONNX'
@@ -30,8 +31,6 @@ interface RerankerTensorOutput {
 export interface RerankerInferenceOptions {
   readonly padding: true
   readonly truncation: true
-  readonly truncationStrategy: 'longest_first'
-  readonly truncationSide: 'right'
   readonly maxLength: number
 }
 
@@ -112,7 +111,7 @@ function logits(output: RerankerTensorOutput, rows: number): Float32Array {
 }
 
 function candidateText(chunk: KnowledgeHit): string {
-  return chunk.title === undefined ? chunk.text : `${chunk.title}\n${chunk.text}`
+  return retrievalText(chunk.title, chunk.sectionPath, chunk.text)
 }
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {
@@ -203,8 +202,6 @@ export class Reranker {
       const output = await this.backend.scorePairs(new Array(batch.length).fill(query), documents, {
         padding: true,
         truncation: true,
-        truncationStrategy: 'longest_first',
-        truncationSide: 'right',
         maxLength: this.maxTokens,
       })
       const batchLogits = logits(output, batch.length)

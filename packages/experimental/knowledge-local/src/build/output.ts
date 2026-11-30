@@ -97,7 +97,7 @@ export async function writeManifest(options: ManifestWriteOptions): Promise<Know
   const manifest: KnowledgeIndexManifest = {
     formatVersion: 4,
     createdBy: {
-      package: '@deepseek-ai/dsh-experimental-knowledge-local',
+      package: '@deepseek-ai/dsh-knowledge-local',
       version: await packageVersion(),
     },
     build: { durationMs: performance.now() - options.startedAt },

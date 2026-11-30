@@ -738,7 +738,7 @@ const TOOL_PACKAGES: ToolPackage[] = [
       'Four task-board tools share the subagent tree’s root Session. Enabling Team mode on the root Session adds task-board guidance alongside standard subagent delegation and control tools. Standard subagent controls provide required identity independently of Team mode; their result report instruction appears only while Team mode is off.',
   },
   {
-    pkg: '@deepseek-ai/dsh-experimental-tool-knowledge',
+    pkg: '@deepseek-ai/dsh-tool-knowledge',
     dir: 'tool-knowledge',
     source: 'packages/experimental/tool-knowledge/src/index.ts',
     requires: ['ctx.tools', 'ctx.knowledge', 'ctx.systemPrompt'],

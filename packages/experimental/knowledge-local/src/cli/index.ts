@@ -30,7 +30,6 @@ import { BGE_M3_MODEL_ID, BGE_M3_REVISION, loadBgeChunkTokenizer } from '../toke
 import {
   CORPUS_CHUNKING_OPTIONS,
   chunkingStrategy,
-  corpusFormat,
   numberOption,
   required,
   type CliInput,
@@ -74,7 +73,14 @@ async function confirmDenseIndex(
   }
 }
 
-/** Build one immutable BM25 or BM25-plus-Dense index. */
+/**
+ * Build one immutable BM25 or BM25-plus-Dense index.
+ * @param argv - CLI flags after `index`.
+ * @param stdin - input stream for interactive Dense index confirmation.
+ * @param stdout - output stream receiving JSON summaries.
+ * @param stderr - error stream receiving interactive prompts.
+ * @returns process exit code (0 on success).
+ */
 export async function runIndex(
   argv: readonly string[],
   stdin: CliInput,
@@ -106,7 +112,6 @@ export async function runIndex(
   if (values.components !== 'bm25' && values.components !== 'bm25,dense') {
     throw new TypeError('--components must be bm25 or bm25,dense')
   }
-  const format = corpusFormat(values['corpus-format'])
   if (values.analyzer !== 'english-v1' && values.analyzer !== 'mixed-zh-en-v1') {
     throw new TypeError('--analyzer must be english-v1 or mixed-zh-en-v1')
   }
@@ -208,7 +213,6 @@ export async function runIndex(
     manifest = await buildKnowledgeIndex({
       corpusPath,
       corpusSource: corpusPath,
-      corpusFormat: format,
       outputDir,
       analyzer: values.analyzer,
       tokenizer,

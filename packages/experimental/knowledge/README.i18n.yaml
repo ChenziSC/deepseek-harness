@@ -1,6 +1,34 @@
-# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
-# side as of the last confirmed-consistent state. Both languages carry equal authority;
-# after editing either side, bring the other along and re-record with:
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/experimental/knowledge/README.md
-README.md: 166eafb04f0ab1dec7df4b6b702710b51038074f
-README.zh.md: c46c22b59274e134f169b4ea9cebce734da158bd
+/:
+  en: 52ba8f007657b55c
+  zh: 371f9882cc2fbc44
+/deepseek-ai-dsh-knowledge:
+  en: ef5338c2a10b1ea7
+  zh: 53aa7eeebef4ab23
+/deepseek-ai-dsh-knowledge/summary:
+  en: f71ef2ae33d1564f
+  zh: 2b0f9c71d5ccfe6d
+/deepseek-ai-dsh-knowledge/table-of-contents:
+  en: 43c40f73fb28b757
+  zh: af1c4a21de38c330
+/deepseek-ai-dsh-knowledge/api:
+  en: 74bb9b56657903bc
+  zh: 2c44bbe986715f51
+/deepseek-ai-dsh-knowledge/composition:
+  en: 0e44f06d90f67ac5
+  zh: 4c8a4593cdf6795f
+/deepseek-ai-dsh-knowledge/model-experience:
+  en: 5466bd4240220cf8
+  zh: 87b1d4f888e5904c
+/deepseek-ai-dsh-knowledge/model-experience/kv-cache-effect:
+  en: 5379749277193777
+  zh: 68e2d8206ed6b7c8
+/deepseek-ai-dsh-knowledge/known-limitations-and-deferred-work:
+  en: 806e21d553ca1e84
+  zh: 62182ee96b83523c
+/deepseek-ai-dsh-knowledge/known-limitations-and-deferred-work/dev-note:
+  en: 31aa0237a8908686
+  zh: c2f50391348f2a0c

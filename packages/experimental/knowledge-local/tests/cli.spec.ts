@@ -18,18 +18,21 @@ describe('dsh-knowledge CLI', () => {
     const stderr = sink()
     await expect(runCli(['--help'], stdout, stderr)).resolves.toBe(0)
     expect(stdout.output).toContain('Usage: dsh-knowledge')
+    expect(stdout.output).toContain('prepare-models')
+    expect(stdout.output).toContain('index')
+    expect(stdout.output).toContain('verify')
     expect(stderr.output).toBe('')
   })
 
-  it('reports missing prepare and evaluate inputs without starting network or models', async () => {
+  it('reports missing prepare-models and verify inputs without starting network or models', async () => {
     const stdout = sink()
     const stderr = sink()
-    await expect(runCli(['evaluate'], stdout, stderr)).resolves.toBe(2)
+    await expect(runCli(['verify'], stdout, stderr)).resolves.toBe(2)
     expect(stderr.output).toContain('--index is required')
 
     stderr.output = ''
-    await expect(runCli(['prepare'], stdout, stderr)).resolves.toBe(2)
-    expect(stderr.output).toContain('prepare requires one dataset name')
+    await expect(runCli(['prepare-models'], stdout, stderr)).resolves.toBe(2)
+    expect(stderr.output).toContain('--model-cache-dir is required')
   })
 
   it('reports missing index options without loading a model', async () => {

@@ -54,7 +54,7 @@ async function* nonBlankCorpusLines(
       line += 1
       const text = pending.slice(0, newline).replace(/\r$/u, '')
       pending = pending.slice(newline + 1)
-      if (text.trim().length > 0 && !(options.corpusFormat === 't2ranking' && line === 1 && text === 'pid\ttext')) {
+      if (text.trim().length > 0) {
         yield { line, text }
       }
     }
@@ -63,7 +63,7 @@ async function* nonBlankCorpusLines(
   if (pending.length > 0) {
     line += 1
     const text = pending.replace(/\r$/u, '')
-    if (text.trim().length > 0 && !(options.corpusFormat === 't2ranking' && line === 1 && text === 'pid\ttext')) {
+    if (text.trim().length > 0) {
       yield { line, text }
     }
   }
@@ -140,7 +140,7 @@ export async function stageCorpus(options: BuildBm25IndexOptions, batchSize: num
     let latin = 0
     let cjk = 0
     for await (const input of nonBlankCorpusLines(options, digest)) {
-      const document = parseCorpusDocumentLine(input.text, options.corpusFormat ?? 'generic', source, input.line)
+      const document = parseCorpusDocumentLine(input.text, source, input.line)
       batch.push({ document, line: input.line })
       const counts = countTextScripts(`${document.title ?? ''}\n${document.text}`)
       latin += counts.latin

@@ -114,6 +114,9 @@ Promotion requires a named product role, documented public behavior and limitati
 | [`forge-session`](forge-session/README.md) | Binds change requests to the Sessions that created, pushed, or tracked them | `ctx.forgeSession` |
 | [`client-ui-forge`](client-ui-forge/README.md) | GUI panel for a Session's Git checkout, worktrees, and bound pull requests | `ctx.forgePanel` |
 | [`forge-bundle`](forge-bundle/README.md) | Default-disabled pull request and worktree panel composition | — |
+| [`knowledge`](knowledge/README.md) | Provider-neutral read-only knowledge retrieval service definition | `ctx.knowledge` |
+| [`knowledge-local`](knowledge-local/README.md) | Immutable local SQLite FTS5 BM25, Dense, HNSW, Hybrid, and reranked knowledge provider | `ctx.knowledge` |
+| [`tool-knowledge`](tool-knowledge/README.md) | Bounded model-facing `knowledge_search` tool and prompt guidance | — |
 
 -----
 
@@ -128,6 +131,7 @@ Promotion requires a named product role, documented public behavior and limitati
 - [Agent Teams subsystem](../../docs/subsystems/agent-team.md) — durable Team types and the `ctx.agentTeams` service API.
 - [Experimental subtree rules](AGENTS.md) — what experimental status does and does not relax.
 - [Execution environment subsystem](../../docs/subsystems/environment.md) — tool functions run in a remote daemon with host handler calls.
+- [Knowledge retrieval subsystem](../../docs/subsystems/knowledge.md) — read-only `ctx.knowledge` service types and contract.
 
 -----
 

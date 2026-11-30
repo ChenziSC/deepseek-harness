@@ -4,7 +4,7 @@ import {
   KnowledgeChunkId,
   type KnowledgeChunkId as KnowledgeChunkIdType,
   type KnowledgeDocumentId,
-} from '@deepseek-ai/dsh-experimental-knowledge'
+} from '@deepseek-ai/dsh-knowledge'
 import { compareCodePoints } from './ordering.ts'
 import type { CorpusDocument } from './corpus.ts'
 import type { ChunkTokenizer } from './tokenizer.ts'
@@ -220,9 +220,16 @@ function skipWhitespaceForward(text: string, offset: number): number {
 function skipWhitespaceBackward(text: string, start: number, end: number): number {
   let current = end
   while (current > start) {
-    const previous = Array.from(text.slice(start, current)).at(-1)
-    if (previous === undefined || !/^\s$/u.test(previous)) break
-    current -= previous.length
+    const low = text.charCodeAt(current - 1)
+    const width = current - 2 >= start
+      && low >= 0xdc00
+      && low <= 0xdfff
+      && text.charCodeAt(current - 2) >= 0xd800
+      && text.charCodeAt(current - 2) <= 0xdbff
+      ? 2
+      : 1
+    if (!/^\s$/u.test(text.slice(current - width, current))) break
+    current -= width
   }
   return current
 }

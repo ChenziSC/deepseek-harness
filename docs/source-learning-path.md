@@ -91,7 +91,7 @@ A request does not make the CLI call one large function. The application first l
 
 1. **Prompt registration:** [`packages/core/system-prompt/src/index.ts`](../packages/core/system-prompt/src/index.ts) aggregates named sections and variables contributed by plugins.
 2. **Tool registration:** [`packages/core/tools/src/index.ts`](../packages/core/tools/src/index.ts) manages tools, presentation intent, and the Code Mode surface.
-3. **Request header:** [`packages/core/session/src/request-header.ts`](../packages/core/session/src/request-header.ts) records the model, options, and context provenance selected for one request.
+3. **Request header:** [`packages/core/session/src/request-header.ts`](../packages/core/session/src/request-header.ts) records the model, options, and context sources selected for one request.
 4. **Runtime English:** Default system prompts, tool schemas, and model format constraints stay in English because they are sent to the model or parsed by machines. Chinese learning explanations belong only in adjacent comments and documentation.
 
 **Observation:** Choose one prompt section and answer who registers it, when it is assembled, which event records it, and which KV Cache prefix a change affects.

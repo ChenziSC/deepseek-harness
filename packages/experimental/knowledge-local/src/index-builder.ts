@@ -1,6 +1,6 @@
 /** Offline construction of immutable local knowledge indexes. */
 
-import { open, type FileHandle } from 'node:fs/promises'
+import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import {
@@ -10,14 +10,11 @@ import {
 import { writeChunkPayload } from './build/chunks.ts'
 import {
   createDenseIndexBuildPlan,
-  denseIndexBuildPlan,
   importExactVectors,
   resolveDenseIndexMode,
   validateDenseOptions,
-  validateDeriveOptions,
   vectorCacheConfig,
   writeDenseVectors,
-  writeDerivedDenseVectors,
 } from './build/dense-payload.ts'
 import {
   DENSE_FILE,
@@ -31,10 +28,8 @@ import type {
   BuildKnowledgeIndexOptions,
   DenseIndexMode,
   DenseVectorBuildStats,
-  DeriveKnowledgeIndexOptions,
   KnowledgeIndexBuildStats,
 } from './build/types.ts'
-import { DEFAULT_CHUNKING_STRATEGY } from './chunker.ts'
 import { DENSE_DIMENSIONS } from './dense.ts'
 import {
   DEFAULT_HNSW_CONNECTIVITY,
@@ -44,14 +39,13 @@ import {
   USEARCH_VERSION,
 } from './hnsw.ts'
 import {
-  loadKnowledgeIndex,
   type DenseIndexManifest,
   type KnowledgeIndexManifest,
 } from './index-format.ts'
 import { BGE_DENSE_MODEL_FILE, BGE_QUERY_PREFIX, DEFAULT_DENSE_MAX_TOKENS } from './model-runtime.ts'
 import { KNOWLEDGE_SQLITE_FILE } from './sqlite-index.ts'
 import { KnowledgeSqliteWriter } from './sqlite-writer.ts'
-import { BGE_SMALL_EN_MODEL_ID, BGE_SMALL_EN_REVISION } from './tokenizer.ts'
+import { BGE_M3_MODEL_ID, BGE_M3_REVISION } from './tokenizer.ts'
 import { DenseVectorCache } from './vector-cache.ts'
 
 /** Default number of source documents and chunks committed per SQLite transaction. */
@@ -189,8 +183,8 @@ export async function buildKnowledgeIndex(options: BuildKnowledgeIndexOptions): 
   const denseOptions = options.dense
   if (denseOptions !== undefined) validateDenseOptions(denseOptions)
   const analyzer = options.analyzer ?? MIXED_ZH_EN_ANALYZER
-  const tokenizerModelId = options.tokenizerModelId ?? BGE_SMALL_EN_MODEL_ID
-  const tokenizerRevision = options.tokenizerRevision ?? BGE_SMALL_EN_REVISION
+  const tokenizerModelId = options.tokenizerModelId ?? BGE_M3_MODEL_ID
+  const tokenizerRevision = options.tokenizerRevision ?? BGE_M3_REVISION
   await prepareOutputDirectory(options.outputDir)
   let vectorCache: DenseVectorCache | undefined
   let importedVectorCount = 0
@@ -297,122 +291,4 @@ export async function buildKnowledgeIndex(options: BuildKnowledgeIndexOptions): 
   if (denseBuildStats !== undefined) denseOptions?.onVectorBuildStats?.(denseBuildStats)
   options.onBuildStats?.(completed.stats)
   return completed.manifest
-}
-
-/**
- * Derive a smaller format-version-four index from the ordinal prefix of an existing Exact index.
- *
- * The target corpus is chunked again and every Dense input is compared with the source SQLite row
- * at the same ordinal before its existing vector is copied. No embedding model is loaded or called.
- *
- * @param options - source Exact index, target corpus, output, and retained Dense payloads.
- * @returns the target manifest written after SQLite, Exact, and optional HNSW payloads succeed.
- */
-export async function deriveKnowledgeIndexFromExact(
-  options: DeriveKnowledgeIndexOptions,
-): Promise<KnowledgeIndexManifest> {
-  const batchSize = sqliteBatchSize(options)
-  validateDerivedCacheOptions(options)
-  validateDeriveOptions(options)
-  await prepareOutputDirectory(options.outputDir)
-  const source = await loadKnowledgeIndex(options.sourceIndexDir)
-  try {
-    const sourceDense = source.manifest.dense
-    if (sourceDense === undefined || source.dense === undefined) {
-      throw new TypeError('knowledge-local: source index must retain dense.f32le')
-    }
-    const sourceDensePath = source.dense.path
-    const analyzer = options.analyzer ?? source.manifest.bm25.analyzer
-    const tokenizerModelId = options.tokenizerModelId ?? source.manifest.chunking.tokenizerModelId
-    const tokenizerRevision = options.tokenizerRevision ?? source.manifest.chunking.tokenizerRevision
-    if (analyzer !== source.manifest.bm25.analyzer) {
-      throw new TypeError('knowledge-local: derived analyzer must match the source index')
-    }
-    if (
-      options.chunking.maxTokens !== source.manifest.chunking.maxTokens
-      || options.chunking.overlapTokens !== source.manifest.chunking.overlapTokens
-      || (options.chunking.strategy ?? DEFAULT_CHUNKING_STRATEGY) !== source.manifest.chunking.strategy
-    ) {
-      throw new TypeError('knowledge-local: derived chunking must match the source index')
-    }
-    if (
-      tokenizerModelId !== source.manifest.chunking.tokenizerModelId
-      || tokenizerRevision !== source.manifest.chunking.tokenizerRevision
-    ) {
-      throw new TypeError('knowledge-local: derived tokenizer must match the source index')
-    }
-    const connectivity = options.connectivity ?? source.manifest.hnsw?.connectivity ?? DEFAULT_HNSW_CONNECTIVITY
-    const expansionAdd = options.expansionAdd ?? source.manifest.hnsw?.expansionAdd ?? DEFAULT_HNSW_EXPANSION_ADD
-    const exactScanMaxElements = options.exactScanMaxElements ?? sourceDense.exactScanMaxElements
-    const completed = await runBuildPipeline(options, analyzer, tokenizerModelId, tokenizerRevision, batchSize, {
-      buildDense: async ({ staged, writer, chunkCount }) => {
-        const densePlan = denseIndexBuildPlan(
-          staged.documentCount,
-          chunkCount,
-          sourceDense.dimensions,
-          exactScanMaxElements,
-          options.denseIndex,
-          connectivity,
-        )
-        const hnsw = options.denseIndex === 'hnsw' || options.denseIndex === 'both'
-          ? new HnswBuilder({ dimensions: sourceDense.dimensions, connectivity, expansionAdd })
-          : undefined
-        const sourceFile = await open(sourceDensePath, 'r')
-        let exactFile: FileHandle | undefined
-        try {
-          exactFile = options.denseIndex === 'exact' || options.denseIndex === 'both'
-            ? await open(join(options.outputDir, DENSE_FILE), 'wx')
-            : undefined
-          await writeDerivedDenseVectors(
-            sourceFile,
-            source.sqlite,
-            exactFile,
-            writer,
-            chunkCount,
-            sourceDense.dimensions,
-            batchSize,
-            hnsw,
-          )
-        } finally {
-          await Promise.all([sourceFile.close(), exactFile?.close()])
-        }
-        hnsw?.save(join(options.outputDir, HNSW_FILE))
-        return {
-          denseIndex: options.denseIndex,
-          dense: {
-            modelId: sourceDense.modelId,
-            revision: sourceDense.revision,
-            dtype: sourceDense.dtype,
-            modelFile: sourceDense.modelFile,
-            pooling: sourceDense.pooling,
-            normalized: sourceDense.normalized,
-            dimensions: sourceDense.dimensions,
-            maxTokens: sourceDense.maxTokens,
-            queryPrefix: sourceDense.queryPrefix,
-            vectorCount: chunkCount,
-            scanElements: densePlan.scanElements,
-            exactScanMaxElements: densePlan.exactScanMaxElements,
-            requestedIndex: options.denseIndex,
-            recommendedIndex: densePlan.recommendedIndex,
-            resolvedIndex: options.denseIndex,
-            autoDenseIndex: options.denseIndex === 'both' ? densePlan.recommendedIndex : options.denseIndex,
-          },
-          ...(hnsw === undefined ? {} : {
-            hnsw: {
-              library: 'usearch' as const,
-              libraryVersion: USEARCH_VERSION,
-              metric: 'cosine' as const,
-              dtype: 'f32' as const,
-              connectivity,
-              expansionAdd,
-            },
-          }),
-        }
-      },
-    })
-    options.onBuildStats?.(completed.stats)
-    return completed.manifest
-  } finally {
-    source.sqlite.close()
-  }
 }

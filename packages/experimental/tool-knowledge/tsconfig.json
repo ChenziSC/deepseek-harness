@@ -9,10 +9,10 @@
     { "path": "../../../vendor/cosmokit" },
     { "path": "../../../vendor/schemastery" },
     { "path": "../../../vendor/cordis" },
+    { "path": "../../core/agent" },
     { "path": "../../core/system-prompt" },
     { "path": "../../core/tools" },
     { "path": "../../util/timeout" },
-    { "path": "../knowledge" },
-    { "path": "../../runtime-diagnostics/invariants" }
+    { "path": "../knowledge" }
   ]
 }

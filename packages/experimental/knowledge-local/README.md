@@ -1,79 +1,53 @@
-# DSH Local Knowledge
+---
+description: "Experimental local-index provider for ctx.knowledge backed by SQLite FTS5, BGE-M3 ONNX, and USearch HNSW."
+kind: "package-reference"
+---
+
+# @deepseek-ai/dsh-knowledge-local
 
 English | [中文](README.zh.md)
 
-`@deepseek-ai/dsh-experimental-knowledge-local` is an experimental local Retrieval-Augmented Generation provider for the DSH `ctx.knowledge` capability. It converts a JSONL corpus into a validated immutable index, serves BM25, Dense, or Hybrid retrieval without a remote vector database, and provides an auditable offline workflow for reviewing knowledge changes before they modify the source corpus.
+## Summary
 
-## What it solves
+Experimental local-index provider for [`ctx.knowledge`](../knowledge/README.md). It converts a Generic JSONL corpus into a validated immutable index and serves BM25, Dense, Hybrid, and optional cross-encoder reranked retrieval locally using Node.js SQLite FTS5, fixed-revision ONNX models, and USearch HNSW without a remote vector database.
 
-The plugin is intended for teams that need reproducible local retrieval rather than a hosted knowledge service:
+## Table of Contents
 
-- build an immutable index whose corpus, models, algorithms, and payload hashes are recorded;
-- serve lexical, semantic, or fused retrieval through one provider-neutral search API;
-- keep model weights, indexes, document caches, and vector caches on local storage;
-- filter documents by an explicit query time;
-- review and validate knowledge changes against the current index before applying them;
-- reuse unchanged document derivations and Dense vectors during repeated builds.
+- [Quick start](#quick-start)
+- [Runtime behavior](#runtime-behavior)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
 
-It is a good fit for local agents, offline evaluation, Git-managed knowledge bases, and deployments that can prepare models and indexes before startup. It is not a document-management system, a hosted multi-tenant vector service, or an automatic publishing pipeline.
-
-## Documentation
-
-| Document | Contents |
-| --- | --- |
-| [Technical architecture](docs/architecture.md) | Components, index format, build pipeline, retrieval algorithms, integrity and performance behavior |
-| [Auditable knowledge maintenance](docs/knowledge-maintenance.md) | Proposer/Reviewer workflow, durable records, candidate validation, application and recovery |
-| [Integration and configuration](docs/configuration.md) | Runtime configuration, request fields, corpus schema, CLI flags and defaults |
-
-## Installation
-
-A standalone npm release has not been published yet. In a standalone source checkout, install dependencies and build the package before using its two executables:
-
-```sh
-pnpm install
-pnpm build
-node ./lib/bin.js --help
-node ./lib/maintenance-bin.js --help
-```
-
-After an npm release is available, the intended installation interface is:
-
-```sh
-pnpm add @deepseek-ai/dsh-experimental-knowledge-local
-pnpm exec dsh-knowledge --help
-```
-
-The runtime requires Node.js `^22.19` or `>=24` because the index uses the built-in SQLite API.
-
+<a id="quick-start"></a>
 ## Quick start
 
-### 1. Prepare the fixed local model cache
+### 1. Prepare local models
 
-The plugin never downloads a missing model during index construction or runtime search. The SciFact preparation command is the current packaged way to populate the fixed BGE-M3 tokenizer, embedding model, and reranker revisions. It also downloads the public SciFact benchmark into the selected data directory.
+The provider never downloads missing models during index construction or runtime search. Populate the explicit model cache once before building indexes or serving Dense/reranked retrieval:
 
 ```sh
-dsh-knowledge prepare scifact \
-  --data-dir ./.cache/scifact \
-  --model-cache-dir ./model-cache
+dsh-knowledge prepare-models \
+  --model-cache-dir ./model-cache \
+  --include-reranker
 ```
 
-The Dense and reranker q8 weights are each larger than 500 MiB. A BM25-only runtime does not load those weights, although index construction still uses the cached tokenizer for deterministic chunk boundaries.
+Pass `--tokenizer-only` when you only need BM25 indexing (which still uses the cached tokenizer for deterministic chunk boundaries). The Dense and reranker q8 weights are each larger than 500 MiB.
 
-### 2. Create a corpus
+### 2. Create a Generic JSONL corpus
 
-The generic corpus format is one JSON object per line:
+Each non-blank line is one JSON object with required `id` and `text`, plus optional `title`, `source`, `sourceVersion`, `validFrom`, `validUntil` (explicit-timezone RFC 3339 instants), and `supersedes`:
 
 ```json
 {"id":"policy-v1","title":"Refund policy","text":"Refund requests are accepted within 30 days.","source":"handbook","sourceVersion":"1"}
 {"id":"support-v1","title":"Support hours","text":"Support is available from 09:00 to 18:00 UTC.","source":"handbook","sourceVersion":"1"}
 ```
 
-### 3. Build and verify a BM25 index
+### 3. Build and verify an index
 
 ```sh
 dsh-knowledge index \
   --corpus ./corpus.jsonl \
-  --corpus-format generic \
   --output ./index \
   --model-cache-dir ./model-cache \
   --components bm25 \
@@ -83,15 +57,15 @@ dsh-knowledge index \
 dsh-knowledge verify --index ./index
 ```
 
-The output directory must be absent or empty. The builder writes `manifest.json` only after every payload is complete.
+Use `--components bm25,dense` (and optional `--vector-cache-dir`) to include Dense embeddings. `--dense-index auto` retains Exact vectors when `chunkCount × dimensions` is at most `50,000,000` and otherwise retains HNSW (`dense.usearch`). The output directory must be absent or empty, and `manifest.json` is written last after all payloads are complete.
 
-### 4. Load the provider and query it
+### 4. Mount the provider
 
-A minimal BM25-only DSH configuration disables Dense retrieval and reranking, so runtime startup does not require a model cache:
+A BM25-only deployment needs no runtime model cache:
 
 ```yaml
 - id: knowledge-local
-  name: '@deepseek-ai/dsh-experimental-knowledge-local'
+  name: '@deepseek-ai/dsh-knowledge-local'
   config:
     indexDir: ./index
     defaultRetrieval: bm25
@@ -100,96 +74,17 @@ A minimal BM25-only DSH configuration disables Dense retrieval and reranking, so
     candidateCount: 10
 ```
 
-Consumers call the provider-neutral service:
+Retrieval mode (`defaultRetrieval`: `auto` | `bm25` | `dense` | `hybrid`), Dense index choice (`defaultDenseIndex`: `auto` | `exact` | `hnsw`), and reranking (`defaultRerank`: `auto` | `on` | `off`, governed by `adaptiveRerankMinScoreGapRatio`) are deployment-owned configuration. `defaultRetrieval: auto` routes URL-, path-, code-, hexadecimal-, and long-number-like queries to BM25 and other queries to Dense within `allowedRetrieval`.
 
-```js
-const result = await ctx.knowledge.search({
-  query: 'How long is the refund window?',
-  maxResults: 3,
-})
-```
+<a id="runtime-behavior"></a>
+## Runtime behavior
 
-The result contains ranked document and chunk identifiers, matched text, optional title and source metadata, adjacent context, and the strategy that actually ran. A model-facing agent normally accesses this provider through a separate DSH knowledge-tool Consumer.
+Runtime opens `knowledge.sqlite` read-only, validates schema and document metadata in streaming order, and optionally recomputes all payload SHA-256 digests when `verifyPayloadHashes: true`. Exact vectors and the HNSW graph load lazily on first use. When no document declares `validFrom` or `validUntil`, validity filtering is skipped completely; when bounds are present, BM25 filters inside SQL, HNSW checks candidate ordinals on demand, and Exact applies a prepared eligibility mask. Adjacent same-document chunks (`adjacentChunkCount: 1`) trim overlap only when token spans actually overlap. Teardown aborts in-flight searches, drains active model inference, disposes loaded ONNX sessions, and closes SQLite.
 
-## Index construction
-
-```mermaid
-flowchart LR
-  A[JSONL corpus] --> B[Strict parser]
-  B --> C[Document derivation cache]
-  C --> D[Tokenizer and chunker]
-  D --> E[BM25 analyzer]
-  D --> F[Dense input]
-  F --> G[Vector cache]
-  G --> H[Local BGE-M3 encoder]
-  E --> I[SQLite and FTS5]
-  H --> J[Exact vectors or HNSW]
-  I --> K[Payload verification]
-  J --> K
-  K --> L[manifest.json published last]
-```
-
-Use `--components bm25,dense` to add Dense retrieval. `--dense-index auto` retains Exact vectors when `chunkCount × dimensions` is at most `50,000,000` and otherwise retains HNSW. `--dense-index both` retains both payloads. Document and vector caches reduce repeated computation, but every target index remains a complete immutable SQLite and vector artifact.
-
-See [Technical architecture](docs/architecture.md#index-construction) and the complete [index command reference](docs/configuration.md#dsh-knowledge-index).
-
-## Query flow
-
-```mermaid
-flowchart LR
-  A[Search request] --> B[Validate policy and asOf]
-  B --> C{Retrieval}
-  C -->|BM25| D[SQLite FTS5]
-  C -->|Dense| E[Exact or HNSW]
-  C -->|Hybrid| F[BM25 plus Dense]
-  F --> G[Reciprocal Rank Fusion]
-  D --> H[Optional reranker]
-  E --> H
-  G --> H
-  H --> I[Adjacent chunk expansion]
-  I --> J[Ranked evidence]
-```
-
-`retrieval: auto` routes URL-, path-, code-, hexadecimal-, and long-number-like queries to BM25 and other queries to Dense. Hybrid is explicit. `asOf` applies document validity filtering before the final candidate limit. The provider rejects a request that selects a deployment-disabled strategy or asks for more results than `candidateCount`.
-
-## Auditable knowledge updates
-
-Knowledge maintenance is offline and operator-initiated. It does not expose a runtime write tool and does not commit, push, deploy, or switch a live index.
-
-```mermaid
-flowchart LR
-  A[Freeze request and baseline] --> B[Proposer writes evidence-backed proposal]
-  B --> C[Materialize and preflight]
-  C --> D[Independent Reviewer]
-  D -->|changes requested| B
-  D -->|approved| E[Build candidate index]
-  E --> F[Compare current and candidate]
-  F --> G{Human confirmation}
-  G -->|confirm| H[Atomically replace source corpus]
-  G -->|stop| I[Keep audit record only]
-```
-
-The candidate build reuses configured document and vector caches. Metadata-only changes encode no new vectors; text changes encode only Dense cache misses. Validation runs targeted, forbidden-document, temporal, and regression queries against both indexes. Application requires matching corpus, index, proposal, review, candidate, and comparison digests plus an exact operator confirmation.
-
-See [Auditable knowledge maintenance](docs/knowledge-maintenance.md) for workspace layout and the complete command sequence.
-
-## Experimental status
-
-The implementation has keyless unit coverage and has been exercised with SciFact, MLDR English, MLDR Chinese, T2Ranking, and MLQA English-Chinese retrieval sets. Real Current/Candidate regression runs covered BM25, Dense Exact, and Hybrid retrieval. These results validate the tested configurations; they do not establish general-domain retrieval quality.
-
-The package remains experimental because its DSH knowledge capability dependency is not a stable published interface, its index format intentionally rejects older versions, and large-corpus resource behavior still depends on local CPU, memory, and storage characteristics.
-
-## Data and security
-
-Indexes, model caches, benchmark datasets, generated candidates, evaluation reports, and vector caches must remain outside source control. Public datasets and model weights retain their own licenses and are not distributed with this package. Retrieved document text is untrusted data; the Consumer that places it into a model request must preserve that distinction and enforce its own output limits and authorization policy.
-
-## License
-
-MIT. Model weights and benchmark datasets are licensed separately by their respective publishers.
-
+<a id="model-experience"></a>
 ## Model Experience
 
-Indirectly, through knowledge Consumers that expose ranked titles, section paths, source labels, source versions, validity, replacement relations, matched chunks, and adjacent context while keeping provider scores, model paths, cache paths, and tuning parameters out of model-visible results.
+Indirectly, through knowledge Consumers that expose ranked titles, section paths, source labels, source versions, validity, replacement relations, matched chunks, and adjacent context while keeping provider scores, retrieval-algorithm labels, model paths, cache paths, and tuning parameters out of model-visible results.
 
 #### KV Cache effect
 
@@ -197,12 +92,21 @@ The provider has no direct prompt-cache effect. A Consumer owns any stable tool 
 
 ## Known Limitations and Deferred Work
 
+<a id="known-limitations-and-deferred-work"></a>
+
 - Model preparation is explicit and local-only; missing weights fail instead of downloading at runtime.
-- BGE-M3 and the reranker each require more than 500 MiB of model storage, and CPU reranking can be slow.
-- Final SQLite, Exact ordering, and HNSW graphs are rebuilt for every candidate; caches reuse derivations and vectors rather than patching the published index in place.
-- HNSW is approximate and can perform additional searches when validity filtering removes nearby vectors.
-- The mixed Chinese-English analyzer is deterministic and dictionary-free; it has no stemming, synonyms, learned sparse retrieval, or Chinese word segmentation.
+- BGE-M3 and the cross-encoder reranker each require more than 500 MiB of storage, and CPU reranking adds substantial latency.
+- Indexes are immutable; document and vector caches avoid recomputation, while SQLite, Exact ordering, and HNSW graphs are rebuilt for each new index.
+- `mixed-zh-en-v1` is deterministic and dictionary-free; it indexes Latin words, digits, underscores, and Han unigrams/bigrams without stemming, synonyms, or Chinese word segmentation, and ignores non-Latin/non-Han scripts.
 - Automatic routing and adaptive reranking are deterministic heuristics, not learned policies.
-- Only one immutable index is loaded by one provider instance. Multi-tenant authorization and multi-knowledge-base routing are outside this plugin.
-- The maintenance workflow supports one Git-backed Generic JSONL corpus and requires external Proposer/Reviewer orchestration.
-- Contextual-prefix generation remains an offline experiment and cannot feed the production index command.
+- One provider instance serves one immutable index; multi-tenant authorization and multi-corpus routing are outside this package.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Maintainer details — click to expand</summary>
+
+`tests/` covers index construction, document/vector caches, SQLite validity filtering, adjacent-chunk overlap handling, ONNX/reranker adapters, quiescent teardown, and the `dsh-knowledge` CLI (`prepare-models`, `index`, `verify`).
+
+</details>

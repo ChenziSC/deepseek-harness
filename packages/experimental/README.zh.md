@@ -114,6 +114,9 @@ kind: "package-group"
 | [`forge-session`](forge-session/README.zh.md) | 把变更请求绑定到创建、推送或跟踪它们的 Session | `ctx.forgeSession` |
 | [`client-ui-forge`](client-ui-forge/README.zh.md) | 展示 Session 的 Git 检出、worktree 与已绑定 pull request 的 GUI 面板 | `ctx.forgePanel` |
 | [`forge-bundle`](forge-bundle/README.zh.md) | 默认禁用的 pull request 与 worktree 面板组合 | — |
+| [`knowledge`](knowledge/README.zh.md) | 与提供方无关的只读知识检索服务定义 | `ctx.knowledge` |
+| [`knowledge-local`](knowledge-local/README.zh.md) | 基于不可变本地 SQLite FTS5 BM25、Dense、HNSW、Hybrid 与重排的知识提供方 | `ctx.knowledge` |
+| [`tool-knowledge`](tool-knowledge/README.zh.md) | 有界且面向模型的 `knowledge_search` 工具与提示词指引 | — |
 
 -----
 
@@ -128,6 +131,7 @@ kind: "package-group"
 - [Agent Teams 子系统](../../docs/subsystems/agent-team.zh.md)——持久 Team 类型与 `ctx.agentTeams` 服务 API。
 - [实验子树规则](AGENTS.md)——实验状态放宽了什么、不放宽什么。
 - [执行环境子系统](../../docs/subsystems/environment.zh.md)——在远程守护进程中运行工具函数，支持调用 host 端处理函数。
+- [知识检索子系统](../../docs/subsystems/knowledge.zh.md)——只读 `ctx.knowledge` 服务类型与约定。
 
 -----
 

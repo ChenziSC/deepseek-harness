@@ -5,7 +5,7 @@ import {
   KnowledgeChunkId,
   KnowledgeDocumentId,
   type KnowledgeHit,
-} from '@deepseek-ai/dsh-experimental-knowledge'
+} from '@deepseek-ai/dsh-knowledge'
 import {
   analyzeBm25,
   type Bm25Match,
@@ -73,7 +73,14 @@ function optionalInteger(value: unknown, label: string): number | undefined {
   return value
 }
 
-function chunkFromRow(value: unknown): KnowledgeHit {
+/** One stored chunk with its immutable token span in the source document. */
+export interface StoredChunk {
+  readonly hit: KnowledgeHit
+  readonly startToken: number
+  readonly endToken: number
+}
+
+function chunkFromRow(value: unknown): StoredChunk {
   /* v8 ignore next -- node:sqlite returns each selected row as an object. */
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new TypeError('knowledge-local: SQLite chunk row must be an object')
@@ -95,17 +102,21 @@ function chunkFromRow(value: unknown): KnowledgeHit {
   const validUntil = optionalString(row.valid_until, 'document valid-until')
   const supersedes = optionalString(row.supersedes_document_id, 'superseded document id')
   return {
-    documentId: KnowledgeDocumentId(documentId),
-    chunkId: KnowledgeChunkId(chunkId),
-    ...(title === undefined ? {} : { title }),
-    ...(sectionPath === undefined ? {} : { sectionPath }),
-    text: string(row.text, 'chunk text'),
-    ...(source === undefined ? {} : { source }),
-    ...(sourceVersion === undefined ? {} : { sourceVersion }),
-    ...(validFrom === undefined ? {} : { validFrom }),
-    ...(validUntil === undefined ? {} : { validUntil }),
-    ...(supersedes === undefined ? {} : { supersedes: KnowledgeDocumentId(supersedes) }),
-    score: 0,
+    hit: {
+      documentId: KnowledgeDocumentId(documentId),
+      chunkId: KnowledgeChunkId(chunkId),
+      ...(title === undefined ? {} : { title }),
+      ...(sectionPath === undefined ? {} : { sectionPath }),
+      text: string(row.text, 'chunk text'),
+      ...(source === undefined ? {} : { source }),
+      ...(sourceVersion === undefined ? {} : { sourceVersion }),
+      ...(validFrom === undefined ? {} : { validFrom }),
+      ...(validUntil === undefined ? {} : { validUntil }),
+      ...(supersedes === undefined ? {} : { supersedes: KnowledgeDocumentId(supersedes) }),
+      score: 0,
+    },
+    startToken,
+    endToken,
   }
 }
 
@@ -114,11 +125,15 @@ export class KnowledgeSqliteIndex {
   private readonly chunkByOrdinal: StatementSync
   private readonly denseInputAfterOrdinal: StatementSync
   private readonly bm25Search: StatementSync
+  private readonly eligibleOrdinalsStmt: StatementSync
+  private readonly isOrdinalEligibleStmt: StatementSync
+  private readonly hasEligibleDocumentsStmt: StatementSync
   private closed = false
 
   constructor(
     private readonly database: DatabaseSync,
     private readonly analyzer: KnowledgeBm25Analyzer,
+    readonly hasValidityBounds: boolean = false,
   ) {
     this.chunkByOrdinal = database.prepare(`
       SELECT
@@ -148,6 +163,29 @@ export class KnowledgeSqliteIndex {
       ORDER BY bm25(bm25_fts), c.chunk_id COLLATE BINARY
       LIMIT ?
     `)
+    this.eligibleOrdinalsStmt = database.prepare(`
+      SELECT c.ordinal
+      FROM chunks AS c
+      JOIN documents AS d ON d.document_id = c.document_id
+      WHERE (d.valid_from_ms IS NULL OR d.valid_from_ms <= ?)
+        AND (d.valid_until_ms IS NULL OR ? < d.valid_until_ms)
+      ORDER BY c.ordinal
+    `)
+    this.isOrdinalEligibleStmt = database.prepare(`
+      SELECT 1 AS eligible
+      FROM chunks AS c
+      JOIN documents AS d ON d.document_id = c.document_id
+      WHERE c.ordinal = ?
+        AND (d.valid_from_ms IS NULL OR d.valid_from_ms <= ?)
+        AND (d.valid_until_ms IS NULL OR ? < d.valid_until_ms)
+    `)
+    this.hasEligibleDocumentsStmt = database.prepare(`
+      SELECT 1 AS eligible
+      FROM documents
+      WHERE (valid_from_ms IS NULL OR valid_from_ms <= ?)
+        AND (valid_until_ms IS NULL OR ? < valid_until_ms)
+      LIMIT 1
+    `)
   }
 
   /**
@@ -174,6 +212,29 @@ export class KnowledgeSqliteIndex {
   }
 
   /**
+   * Check whether at least one document in the index is valid at one instant.
+   * @param asOfMs - fixed query instant as Unix milliseconds.
+   * @returns whether any document satisfies the validity interval.
+   */
+  hasEligibleDocuments(asOfMs: number): boolean {
+    if (!Number.isSafeInteger(asOfMs)) throw new TypeError('knowledge-local: validity time must be a safe integer')
+    if (!this.hasValidityBounds) return true
+    return this.hasEligibleDocumentsStmt.get(asOfMs, asOfMs) !== undefined
+  }
+
+  /**
+   * Check whether one chunk ordinal belongs to a document valid at one instant.
+   * @param ordinal - chunk ordinal to test.
+   * @param asOfMs - fixed query instant as Unix milliseconds.
+   * @returns whether the chunk's document is valid at `asOfMs`.
+   */
+  isOrdinalEligible(ordinal: number, asOfMs: number): boolean {
+    if (!Number.isSafeInteger(asOfMs)) throw new TypeError('knowledge-local: validity time must be a safe integer')
+    if (!this.hasValidityBounds) return true
+    return this.isOrdinalEligibleStmt.get(ordinal, asOfMs, asOfMs) !== undefined
+  }
+
+  /**
    * Resolve document validity for every chunk ordinal at one instant.
    * @param asOfMs - fixed query instant as Unix milliseconds.
    * @param chunkCount - manifest chunk count used to size the mask.
@@ -182,20 +243,14 @@ export class KnowledgeSqliteIndex {
   eligibleOrdinals(asOfMs: number, chunkCount: number): { readonly mask: Uint8Array; readonly count: number } {
     if (!Number.isSafeInteger(asOfMs)) throw new TypeError('knowledge-local: validity time must be a safe integer')
     const mask = new Uint8Array(chunkCount)
-    const rows = this.database.prepare(`
-      SELECT c.ordinal
-      FROM chunks AS c
-      JOIN documents AS d ON d.document_id = c.document_id
-      WHERE (d.valid_from_ms IS NULL OR d.valid_from_ms <= ?)
-        AND (d.valid_until_ms IS NULL OR ? < d.valid_until_ms)
-      ORDER BY c.ordinal
-    `).all(asOfMs, asOfMs)
-    for (const value of rows) {
+    let count = 0
+    for (const value of this.eligibleOrdinalsStmt.iterate(asOfMs, asOfMs)) {
       const ordinal = integer((value as Record<string, unknown>)['ordinal'], 'eligible ordinal')
       if (ordinal >= chunkCount) throw new TypeError('knowledge-local: SQLite eligible ordinal is out of range')
       mask[ordinal] = 1
+      count += 1
     }
-    return { mask, count: rows.length }
+    return { mask, count }
   }
 
   /**
@@ -207,16 +262,16 @@ export class KnowledgeSqliteIndex {
     return ordinals.map((ordinal) => {
       const row = this.chunkByOrdinal.get(ordinal)
       if (row === undefined) throw new TypeError(`knowledge-local: SQLite chunk ordinal ${ordinal} is missing`)
-      return { ...chunkFromRow(row), score: 0 }
+      return { ...chunkFromRow(row).hit, score: 0 }
     })
   }
 
   /**
-   * Load immediate same-document neighbors for one ranked chunk.
+   * Load immediate same-document neighbors and token spans for one ranked chunk.
    * @param ordinal - ranked chunk ordinal.
-   * @returns optional previous and next chunks without retrieval scores.
+   * @returns current chunk and optional same-document previous and next chunks.
    */
-  adjacentChunks(ordinal: number): { readonly previous?: KnowledgeHit; readonly next?: KnowledgeHit } {
+  adjacentChunks(ordinal: number): { readonly current: StoredChunk; readonly previous?: StoredChunk; readonly next?: StoredChunk } {
     const currentRow = this.chunkByOrdinal.get(ordinal)
     if (currentRow === undefined) throw new TypeError(`knowledge-local: SQLite chunk ordinal ${ordinal} is missing`)
     const current = chunkFromRow(currentRow)
@@ -225,8 +280,9 @@ export class KnowledgeSqliteIndex {
     const previous = previousRow === undefined ? undefined : chunkFromRow(previousRow)
     const next = nextRow === undefined ? undefined : chunkFromRow(nextRow)
     return {
-      ...(previous?.documentId === current.documentId ? { previous } : {}),
-      ...(next?.documentId === current.documentId ? { next } : {}),
+      current,
+      ...(previous?.hit.documentId === current.hit.documentId ? { previous } : {}),
+      ...(next?.hit.documentId === current.hit.documentId ? { next } : {}),
     }
   }
 
@@ -244,7 +300,7 @@ export class KnowledgeSqliteIndex {
       JOIN documents AS d ON d.document_id = c.document_id
       ORDER BY c.ordinal
     `).all()
-    return rows.map(row => ({ ...chunkFromRow(row), score: 0 }))
+    return rows.map(row => ({ ...chunkFromRow(row).hit, score: 0 }))
   }
 
   /**
@@ -325,8 +381,11 @@ export function openKnowledgeSqlite(
         valid_until, valid_until_ms, supersedes_document_id
       FROM documents
       ORDER BY document_id COLLATE BINARY
-    `).all()
+    `).iterate()
+    let documentRowCount = 0
+    let hasValidityBounds = false
     for (const value of documentRows) {
+      documentRowCount += 1
       const row = value as Record<string, unknown>
       const documentId = string(row['document_id'], 'document id')
       const sourceVersion = optionalString(row['source_version'], 'document source version')
@@ -341,12 +400,14 @@ export function openKnowledgeSqlite(
         throw new TypeError('knowledge-local: SQLite document validity fields are incomplete')
       }
       if (validFrom !== undefined) {
+        hasValidityBounds = true
         const parsed = parseRfc3339Instant(validFrom, 'SQLite document valid-from')
         if (parsed.epochMs !== validFromMs || parsed.text !== validFrom) {
           throw new TypeError('knowledge-local: SQLite document valid-from fields disagree')
         }
       }
       if (validUntil !== undefined) {
+        hasValidityBounds = true
         const parsed = parseRfc3339Instant(validUntil, 'SQLite document valid-until')
         if (parsed.epochMs !== validUntilMs || parsed.text !== validUntil) {
           throw new TypeError('knowledge-local: SQLite document valid-until fields disagree')
@@ -373,7 +434,7 @@ export function openKnowledgeSqlite(
     const maximumOrdinal = safeInteger(counts['maximum_ordinal'], 'maximum ordinal')
     if (
       integer(counts['chunk_count'], 'chunk count') !== chunkCount
-      || documentRows.length !== documentCount
+      || documentRowCount !== documentCount
       || minimumOrdinal !== 0
       || maximumOrdinal !== chunkCount - 1
       || integer(ftsCount['count'], 'FTS row count') !== chunkCount
@@ -382,7 +443,7 @@ export function openKnowledgeSqlite(
     ) {
       throw new TypeError('knowledge-local: SQLite document or chunk counts disagree with the manifest')
     }
-    return new KnowledgeSqliteIndex(database, analyzer)
+    return new KnowledgeSqliteIndex(database, analyzer, hasValidityBounds)
   } catch (error) {
     database.close()
     throw error

@@ -1,6 +1,43 @@
-# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
-# side as of the last confirmed-consistent state. Both languages carry equal authority;
-# after editing either side, bring the other along and re-record with:
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/experimental/tool-knowledge/README.md
-README.md: 9e018e40a13f32f24c9632edb34562534fdf00fd
-README.zh.md: d2dada839905e7b5d0fc2cbb247c8d6b20e44fc3
+/:
+  en: e0fd795142cc587c
+  zh: 8ddfda6c8e60a038
+/deepseek-ai-dsh-tool-knowledge:
+  en: 22ff894c410d210e
+  zh: d40c96ddd9acaf65
+/deepseek-ai-dsh-tool-knowledge/summary:
+  en: 2cfb2e3772a76a9f
+  zh: bb4aa8a4d3545e30
+/deepseek-ai-dsh-tool-knowledge/table-of-contents:
+  en: c2d498a6d1452b42
+  zh: e88e715eb2788345
+/deepseek-ai-dsh-tool-knowledge/config:
+  en: 703b730713e6b27d
+  zh: fa553276b5496cef
+/deepseek-ai-dsh-tool-knowledge/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-tool-knowledge/model-experience/knowledge-search:
+  en: 45195faf9ffbaa49
+  zh: 45195faf9ffbaa49
+/deepseek-ai-dsh-tool-knowledge/model-experience/knowledge-search/what-the-model-sees:
+  en: 3cea269903d0ee81
+  zh: deab3ed480784f53
+/deepseek-ai-dsh-tool-knowledge/model-experience/knowledge-search/what-the-model-sees/stable-instruction:
+  en: 4810235874a56a71
+  zh: b3811865e12a7896
+/deepseek-ai-dsh-tool-knowledge/model-experience/knowledge-search/token-effect:
+  en: 32c396259f35d381
+  zh: 3a1e4b07d13d7ae9
+/deepseek-ai-dsh-tool-knowledge/model-experience/knowledge-search/kv-cache-effect:
+  en: 956c14c36eb68fc9
+  zh: f06ad91f46a4aff0
+/deepseek-ai-dsh-tool-knowledge/known-limitations-and-deferred-work:
+  en: aa84879685a69ad5
+  zh: 23f5311c5ef3f9ce
+/deepseek-ai-dsh-tool-knowledge/known-limitations-and-deferred-work/dev-note:
+  en: eb606f7dde59032b
+  zh: 21965c8963ce4ed9

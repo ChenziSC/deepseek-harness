@@ -45,7 +45,11 @@ export function inImmediateTransaction<T>(database: DatabaseSync, work: () => T)
   }
 }
 
-/** Return whether a durable text value is a lowercase SHA-256 digest. */
+/**
+ * Return whether a durable text value is a lowercase SHA-256 digest.
+ * @param value - untrusted value read from durable storage.
+ * @returns whether `value` is a 64-character lowercase hex SHA-256 string.
+ */
 export function isSha256Digest(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value)
 }

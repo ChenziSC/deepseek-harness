@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { KnowledgeChunkId, KnowledgeDocumentId } from '@deepseek-ai/dsh-experimental-knowledge'
+import { KnowledgeChunkId, KnowledgeDocumentId } from '@deepseek-ai/dsh-knowledge'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CorpusDocument } from '../src/corpus.ts'
 import {

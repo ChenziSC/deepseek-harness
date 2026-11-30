@@ -32,7 +32,7 @@ describe('package entrypoint', () => {
   })
 
   it('keeps provider, index construction, and product CLI commands independent of offline experiments', async () => {
-    const graph = await productionGraph(['index.ts', 'index-builder.ts', 'cli/index.ts', 'cli/derive.ts'])
+    const graph = await productionGraph(['index.ts', 'index-builder.ts', 'cli.ts', 'cli/index.ts', 'cli/prepare-models.ts', 'cli/verify.ts'])
     expect([...graph].filter(path => path.includes('/offline/'))).toEqual([])
   })
 })

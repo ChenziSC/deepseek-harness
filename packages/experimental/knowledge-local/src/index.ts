@@ -1,4 +1,4 @@
-/** Experimental local-index provider for `ctx.knowledge`. @module @deepseek-ai/dsh-experimental-knowledge-local */
+/** Experimental local-index provider for `ctx.knowledge`. @module @deepseek-ai/dsh-knowledge-local */
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -42,7 +42,7 @@ export const Config: z<Config> = z.object({
   verifyPayloadHashes: z.boolean().default(false),
   defaultRetrieval: z.union(['auto', 'bm25', 'dense', 'hybrid'] as const).default(DEFAULT_RETRIEVAL),
   defaultDenseIndex: z.union(['auto', 'exact', 'hnsw'] as const).default(DEFAULT_DENSE_INDEX),
-  defaultRerank: z.union(['on', 'off'] as const).default(DEFAULT_RERANK),
+  defaultRerank: z.union(['auto', 'on', 'off'] as const).default(DEFAULT_RERANK),
   allowedRetrieval: z.array(z.union(['bm25', 'dense', 'hybrid'] as const)).min(1).default([...DEFAULT_ALLOWED_RETRIEVAL]),
   allowedDenseIndexes: z.array(z.union(['exact', 'hnsw'] as const)).default([...DEFAULT_ALLOWED_DENSE_INDEXES]),
   allowedRerank: z.boolean().default(true),

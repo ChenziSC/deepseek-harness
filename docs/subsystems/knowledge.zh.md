@@ -2,7 +2,7 @@
 
 [English](knowledge.md) | 中文
 
-实验性知识 seam 通过 `ctx.knowledge` 提供只读排序检索。[`@deepseek-ai/dsh-experimental-knowledge`](../../packages/experimental/knowledge) 定义服务和提供方无关的数据，[`@deepseek-ai/dsh-experimental-knowledge-local`](../../packages/experimental/knowledge-local) 提供本地检索，[`@deepseek-ai/dsh-experimental-tool-knowledge`](../../packages/experimental/tool-knowledge) 提供面向模型的工具。
+实验性知识 seam 通过 `ctx.knowledge` 提供只读排序检索。[`@deepseek-ai/dsh-knowledge`](../../packages/experimental/knowledge) 定义服务和提供方无关的数据，[`@deepseek-ai/dsh-knowledge-local`](../../packages/experimental/knowledge-local) 提供本地检索，[`@deepseek-ai/dsh-tool-knowledge`](../../packages/experimental/tool-knowledge) 提供面向模型的工具。
 
 源文件：[`packages/experimental/knowledge/src/types.ts`](../../packages/experimental/knowledge/src/types.ts)
 
@@ -20,29 +20,9 @@ type KnowledgeDocumentId = Branded<'KnowledgeDocumentId'>
 type KnowledgeChunkId = Branded<'KnowledgeChunkId'>
 ```
 
-## 检索策略
+## 文档元数据
 
-调用方只能请求与提供方无关的选项。提供方应用允许集合和默认值、解析 `auto`，并返回实际执行的策略。解析后的 BM25 策略不包含 Dense 索引信息。
-
-```ts type-equiv
-/** Provider-neutral recall preference requested for one search. */
-type KnowledgeRetrieval = 'auto' | 'bm25' | 'dense' | 'hybrid'
-```
-
-```ts type-equiv
-/** Concrete recall algorithm executed by a provider. */
-type ResolvedKnowledgeRetrieval = Exclude<KnowledgeRetrieval, 'auto'>
-```
-
-```ts type-equiv
-/** Provider-neutral Dense index preference requested for one search. */
-type KnowledgeDenseIndex = 'auto' | 'exact' | 'hnsw'
-```
-
-```ts type-equiv
-/** Provider-neutral reranking preference requested for one search. */
-type KnowledgeRerank = 'auto' | 'on' | 'off'
-```
+可选的来源自有元数据描述文档版本、包含式生效时间、排除式失效时间以及直接替代关系。
 
 ```ts type-equiv
 /** Optional source-owned version and validity metadata for one document. */
@@ -58,33 +38,9 @@ interface KnowledgeDocumentMetadata {
 }
 ```
 
-```ts type-equiv
-/** Optional high-level retrieval choices for one search. */
-interface KnowledgeSearchStrategy {
-  /** Recall preference; `auto` lets the provider route the query. */
-  readonly retrieval?: KnowledgeRetrieval
-  /** Dense index preference; meaningful only for Dense and Hybrid recall. */
-  readonly denseIndex?: KnowledgeDenseIndex
-  /** Reranking preference; `auto` uses the provider default. */
-  readonly rerank?: KnowledgeRerank
-}
-```
-
-```ts type-equiv
-/** High-level retrieval choices executed by a provider. */
-interface ResolvedKnowledgeSearchStrategy {
-  /** Recall algorithm used for this result. */
-  readonly retrieval: ResolvedKnowledgeRetrieval
-  /** Dense index used by Dense or Hybrid recall. */
-  readonly denseIndex?: Exclude<KnowledgeDenseIndex, 'auto'>
-  /** Whether neural reranking was applied. */
-  readonly rerank: boolean
-}
-```
-
 ## 检索请求
 
-调用方提供非空自然语言查询、最大排序命中数量、可选的高层检索选项，并可提供用于历史有效期过滤的明确 RFC 3339 时点。提供方通过 [Service Definition README](../../packages/experimental/knowledge/README.zh.md) 记录的错误码拒绝无效或不允许的请求。
+调用方提供非空自然语言查询、最大排序命中数量，并可提供用于历史有效期过滤的明确 RFC 3339 时点。检索算法、索引结构和重排序策略完全由提供方部署配置决定。提供方通过 [Service Definition README](../../packages/experimental/knowledge/README.zh.md) 记录的错误码拒绝无效请求。
 
 ```ts type-equiv
 /** One provider-neutral retrieval request. */
@@ -93,8 +49,6 @@ interface KnowledgeSearchRequest {
   readonly query: string
   /** Maximum number of ranked hits the provider may return. */
   readonly maxResults: number
-  /** Optional high-level retrieval choices interpreted by the provider. */
-  readonly strategy?: KnowledgeSearchStrategy
   /** Optional RFC 3339 instant used for validity filtering at a requested time. */
   readonly asOf?: string
 }
@@ -133,8 +87,6 @@ interface KnowledgeHit extends KnowledgeDocumentMetadata {
 interface KnowledgeSearchResult {
   /** Hits in final descending rank order. */
   readonly hits: readonly KnowledgeHit[]
-  /** High-level retrieval choices executed for this result. */
-  readonly strategy: ResolvedKnowledgeSearchStrategy
 }
 ```
 

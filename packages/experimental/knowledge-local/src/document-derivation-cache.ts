@@ -9,7 +9,7 @@ import {
   KnowledgeDocumentId,
   type KnowledgeChunkId as KnowledgeChunkIdType,
   type KnowledgeDocumentId as KnowledgeDocumentIdType,
-} from '@deepseek-ai/dsh-experimental-knowledge'
+} from '@deepseek-ai/dsh-knowledge'
 import type { KnowledgeBm25Analyzer } from './bm25.ts'
 import type { ChunkingStrategy } from './chunker.ts'
 import type { CorpusDocument } from './corpus.ts'

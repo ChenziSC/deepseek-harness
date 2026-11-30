@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Process entry point for offline knowledge preparation, indexing, and evaluation.
- * @module @deepseek-ai/dsh-experimental-knowledge-local/bin
+ * @module @deepseek-ai/dsh-knowledge-local/bin
  */
 
 import { runCli } from './cli.ts'

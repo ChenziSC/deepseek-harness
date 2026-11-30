@@ -1,39 +1,34 @@
-/** Pure resolution of provider defaults and caller-selected retrieval strategy. */
+/** Pure resolution of deployment-owned local retrieval strategy. */
 
-import {
-  KnowledgeError,
-  type KnowledgeDenseIndex,
-  type KnowledgeRerank,
-  type KnowledgeRetrieval,
-  type ResolvedKnowledgeRetrieval,
-  type KnowledgeSearchStrategy,
-} from '@deepseek-ai/dsh-experimental-knowledge'
+import { KnowledgeError } from '@deepseek-ai/dsh-knowledge'
+import type {
+  LocalKnowledgeDenseIndex,
+  LocalKnowledgeRerank,
+  LocalKnowledgeRetrieval,
+  ResolvedLocalKnowledgeRetrieval,
+} from './config.ts'
 
 /** Provider policy used to resolve one search strategy. */
 export interface KnowledgeSearchPolicy {
-  readonly defaultRetrieval: KnowledgeRetrieval
-  readonly defaultDenseIndex: KnowledgeDenseIndex
-  readonly defaultRerank: Exclude<KnowledgeRerank, 'auto'>
-  readonly allowedRetrieval: readonly ResolvedKnowledgeRetrieval[]
-  readonly allowedDenseIndexes: readonly Exclude<KnowledgeDenseIndex, 'auto'>[]
+  readonly defaultRetrieval: LocalKnowledgeRetrieval
+  readonly defaultDenseIndex: LocalKnowledgeDenseIndex
+  readonly defaultRerank: LocalKnowledgeRerank
+  readonly allowedRetrieval: readonly ResolvedLocalKnowledgeRetrieval[]
+  readonly allowedDenseIndexes: readonly Exclude<LocalKnowledgeDenseIndex, 'auto'>[]
   readonly allowedRerank: boolean
 }
 
 /** Dense index capabilities recorded by one loaded index. */
 export interface KnowledgeSearchCapabilities {
-  readonly autoDenseIndex: Exclude<KnowledgeDenseIndex, 'auto'>
-  readonly availableDenseIndexes: readonly Exclude<KnowledgeDenseIndex, 'auto'>[]
+  readonly autoDenseIndex: Exclude<LocalKnowledgeDenseIndex, 'auto'>
+  readonly availableDenseIndexes: readonly Exclude<LocalKnowledgeDenseIndex, 'auto'>[]
 }
 
 /** Concrete retrieval plan resolved before recall candidates exist. */
 export interface KnowledgeSearchExecutionPlan {
-  readonly retrieval: ResolvedKnowledgeRetrieval
-  readonly denseIndex?: Exclude<KnowledgeDenseIndex, 'auto'>
-  readonly rerank: KnowledgeRerank
-}
-
-function notAllowed(message: string): never {
-  throw new KnowledgeError(message, 'KNOWLEDGE_STRATEGY_NOT_ALLOWED')
+  readonly retrieval: ResolvedLocalKnowledgeRetrieval
+  readonly denseIndex?: Exclude<LocalKnowledgeDenseIndex, 'auto'>
+  readonly rerank: LocalKnowledgeRerank
 }
 
 function hasExactTermSignal(query: string): boolean {
@@ -44,61 +39,52 @@ function hasExactTermSignal(query: string): boolean {
     || /\b\d{6,}\b/u.test(query)
 }
 
-function routedRetrieval(query: string): ResolvedKnowledgeRetrieval {
+function routedRetrieval(query: string): ResolvedLocalKnowledgeRetrieval {
   if (hasExactTermSignal(query)) return 'bm25'
   return 'dense'
 }
 
 function allowedRetrieval(
-  preferred: ResolvedKnowledgeRetrieval,
-  allowed: readonly ResolvedKnowledgeRetrieval[],
-): ResolvedKnowledgeRetrieval {
-  const fallbacks: Record<ResolvedKnowledgeRetrieval, readonly ResolvedKnowledgeRetrieval[]> = {
+  preferred: ResolvedLocalKnowledgeRetrieval,
+  allowed: readonly ResolvedLocalKnowledgeRetrieval[],
+): ResolvedLocalKnowledgeRetrieval {
+  const fallbacks: Record<ResolvedLocalKnowledgeRetrieval, readonly ResolvedLocalKnowledgeRetrieval[]> = {
     bm25: ['bm25', 'hybrid', 'dense'],
     dense: ['dense', 'hybrid', 'bm25'],
     hybrid: ['hybrid', 'dense', 'bm25'],
   }
   const selected = fallbacks[preferred].find(value => allowed.includes(value))
   /* v8 ignore next -- configuration validation requires a non-empty concrete allowed set. */
-  if (selected === undefined) notAllowed('No knowledge retrieval strategy is allowed.')
+  if (selected === undefined) {
+    throw new KnowledgeError('No knowledge retrieval strategy is allowed.', 'KNOWLEDGE_SEARCH_FAILED')
+  }
   return selected
 }
 
 /**
- * Resolve one request against immutable deployment policy and index capabilities.
+ * Resolve one query against immutable deployment policy and index capabilities.
  * @param query - validated query text used by automatic routing.
- * @param request - optional caller-selected high-level strategy.
  * @param policy - validated provider defaults and allowed values.
  * @param capabilities - immutable Dense index choices available to this provider.
  * @returns the complete high-level strategy to execute.
  */
 export function resolveKnowledgeSearchStrategy(
   query: string,
-  request: KnowledgeSearchStrategy | undefined,
   policy: KnowledgeSearchPolicy,
   capabilities: KnowledgeSearchCapabilities,
 ): KnowledgeSearchExecutionPlan {
-  const requestedRetrieval = request?.retrieval ?? policy.defaultRetrieval
-  const retrieval = requestedRetrieval === 'auto'
+  const retrieval = policy.defaultRetrieval === 'auto'
     ? allowedRetrieval(routedRetrieval(query), policy.allowedRetrieval)
-    : requestedRetrieval
-  if (!policy.allowedRetrieval.includes(retrieval)) {
-    notAllowed(`Knowledge retrieval strategy ${JSON.stringify(requestedRetrieval)} is not allowed.`)
-  }
-
-  if (retrieval === 'bm25' && request?.denseIndex !== undefined && request.denseIndex !== 'auto') {
-    throw new KnowledgeError('BM25 retrieval cannot select a Dense index.', 'KNOWLEDGE_INVALID_REQUEST')
-  }
-
-  const rerank = request?.rerank ?? policy.defaultRerank
-  if (rerank !== 'off' && !policy.allowedRerank) notAllowed('Knowledge reranking is not allowed.')
+    : policy.defaultRetrieval
+  const rerank = policy.defaultRerank
 
   if (retrieval === 'bm25') return { retrieval, rerank }
 
-  const denseRequest = request?.denseIndex ?? policy.defaultDenseIndex
-  const denseIndex = denseRequest === 'auto' ? capabilities.autoDenseIndex : denseRequest
+  const denseIndex = policy.defaultDenseIndex === 'auto'
+    ? capabilities.autoDenseIndex
+    : policy.defaultDenseIndex
   if (!policy.allowedDenseIndexes.includes(denseIndex)) {
-    notAllowed(`Knowledge Dense index ${JSON.stringify(denseIndex)} is not allowed.`)
+    throw new KnowledgeError(`Knowledge Dense index ${JSON.stringify(denseIndex)} is not allowed.`, 'KNOWLEDGE_SEARCH_FAILED')
   }
   if (!capabilities.availableDenseIndexes.includes(denseIndex)) {
     throw new KnowledgeError(`Knowledge index does not provide ${denseIndex} Dense retrieval.`, 'KNOWLEDGE_SEARCH_FAILED')

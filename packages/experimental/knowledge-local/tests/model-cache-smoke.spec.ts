@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { KnowledgeChunkId, KnowledgeDocumentId } from '@deepseek-ai/dsh-experimental-knowledge'
+import { KnowledgeChunkId, KnowledgeDocumentId } from '@deepseek-ai/dsh-knowledge'
 import { DENSE_DIMENSIONS } from '../src/dense.ts'
 import { loadDenseEncoder } from '../src/model-runtime.ts'
 import { loadReranker } from '../src/reranker.ts'

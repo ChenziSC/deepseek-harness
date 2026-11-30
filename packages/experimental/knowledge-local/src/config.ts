@@ -1,11 +1,5 @@
 /** Loader configuration for the local knowledge provider. */
 
-import type {
-  KnowledgeDenseIndex,
-  KnowledgeRerank,
-  KnowledgeRetrieval,
-  ResolvedKnowledgeRetrieval,
-} from '@deepseek-ai/dsh-experimental-knowledge'
 import {
   BGE_DENSE_DTYPE,
   BGE_DENSE_MODEL_FILE,
@@ -24,24 +18,33 @@ import {
 } from './reranker.ts'
 import { BGE_M3_MODEL_ID, BGE_M3_REVISION } from './tokenizer.ts'
 
+/** Recall mode configured for local retrieval. */
+export type LocalKnowledgeRetrieval = 'auto' | 'bm25' | 'dense' | 'hybrid'
+/** Concrete recall algorithm executed by the local provider. */
+export type ResolvedLocalKnowledgeRetrieval = Exclude<LocalKnowledgeRetrieval, 'auto'>
+/** Dense index preference configured for local retrieval. */
+export type LocalKnowledgeDenseIndex = 'auto' | 'exact' | 'hnsw'
+/** Reranking mode configured for local retrieval. */
+export type LocalKnowledgeRerank = 'auto' | 'on' | 'off'
+
 /** Default number of candidates retained by the local provider. */
 export const DEFAULT_CANDIDATE_COUNT = 50
 /** Default number of recalled candidates scored by the cross-encoder. */
 export const DEFAULT_RERANKER_CANDIDATE_COUNT = 20
-/** Default recall algorithm for requests without an explicit strategy. */
-export const DEFAULT_RETRIEVAL: KnowledgeRetrieval = 'auto'
-/** Default Dense index preference for requests without an explicit strategy. */
-export const DEFAULT_DENSE_INDEX: KnowledgeDenseIndex = 'auto'
-/** Default reranking preference for requests without an explicit strategy. */
-export const DEFAULT_RERANK: Exclude<KnowledgeRerank, 'auto'> = 'off'
+/** Default recall algorithm used by the local provider. */
+export const DEFAULT_RETRIEVAL: LocalKnowledgeRetrieval = 'auto'
+/** Default Dense index preference used by the local provider. */
+export const DEFAULT_DENSE_INDEX: LocalKnowledgeDenseIndex = 'auto'
+/** Default reranking mode used by the local provider. */
+export const DEFAULT_RERANK: LocalKnowledgeRerank = 'off'
 /** Default recall algorithms exposed by the provider. */
-export const DEFAULT_ALLOWED_RETRIEVAL: readonly ResolvedKnowledgeRetrieval[] = ['bm25', 'dense', 'hybrid']
+export const DEFAULT_ALLOWED_RETRIEVAL: readonly ResolvedLocalKnowledgeRetrieval[] = ['bm25', 'dense', 'hybrid']
 /** Default normalized score-gap ratio above which adaptive reranking is skipped. */
 export const DEFAULT_ADAPTIVE_RERANK_MIN_SCORE_GAP_RATIO = 0.15
 /** Default number of adjacent chunks attached to each ranked match. */
 export const DEFAULT_ADJACENT_CHUNK_COUNT = 1
 /** Dense indexes supported by the local provider. */
-export const DEFAULT_ALLOWED_DENSE_INDEXES: readonly Exclude<KnowledgeDenseIndex, 'auto'>[] = ['exact', 'hnsw']
+export const DEFAULT_ALLOWED_DENSE_INDEXES: readonly Exclude<LocalKnowledgeDenseIndex, 'auto'>[] = ['exact', 'hnsw']
 
 /** Local BM25, Dense, and Hybrid retrieval configuration. */
 export interface LocalKnowledgeConfig {
@@ -49,17 +52,17 @@ export interface LocalKnowledgeConfig {
   indexDir: string
   /** Recompute all payload hashes during activation instead of checking sizes only. */
   verifyPayloadHashes?: boolean
-  /** Recall preference used when a request omits it. */
-  defaultRetrieval?: KnowledgeRetrieval
-  /** Dense index preference used when a request omits it. */
-  defaultDenseIndex?: KnowledgeDenseIndex
-  /** Reranking preference used when a request omits it or requests `auto`. */
-  defaultRerank?: Exclude<KnowledgeRerank, 'auto'>
-  /** Recall algorithms callers may request. */
-  allowedRetrieval?: ResolvedKnowledgeRetrieval[]
-  /** Concrete Dense indexes callers may request. */
-  allowedDenseIndexes?: Array<Exclude<KnowledgeDenseIndex, 'auto'>>
-  /** Whether callers may request reranking. */
+  /** Recall mode used for searches; `auto` routes exact identifiers to BM25 and other queries to Dense. */
+  defaultRetrieval?: LocalKnowledgeRetrieval
+  /** Dense index preference used for Dense and Hybrid searches; `auto` follows the index manifest. */
+  defaultDenseIndex?: LocalKnowledgeDenseIndex
+  /** Reranking mode used for searches; `auto` applies reranking when the top-two recall gap is below `adaptiveRerankMinScoreGapRatio`. */
+  defaultRerank?: LocalKnowledgeRerank
+  /** Concrete recall algorithms this deployment permits automatic routing or defaults to use. */
+  allowedRetrieval?: ResolvedLocalKnowledgeRetrieval[]
+  /** Concrete Dense indexes this deployment permits. */
+  allowedDenseIndexes?: Array<Exclude<LocalKnowledgeDenseIndex, 'auto'>>
+  /** Whether cross-encoder reranking is enabled for this deployment. */
   allowedRerank?: boolean
   /** Number of candidates retained before the caller result limit is applied. */
   candidateCount?: number
@@ -105,11 +108,11 @@ export interface LocalKnowledgeConfig {
 export interface ResolvedConfig {
   readonly indexDir: string
   readonly verifyPayloadHashes: boolean
-  readonly defaultRetrieval: KnowledgeRetrieval
-  readonly defaultDenseIndex: KnowledgeDenseIndex
-  readonly defaultRerank: Exclude<KnowledgeRerank, 'auto'>
-  readonly allowedRetrieval: readonly ResolvedKnowledgeRetrieval[]
-  readonly allowedDenseIndexes: readonly Exclude<KnowledgeDenseIndex, 'auto'>[]
+  readonly defaultRetrieval: LocalKnowledgeRetrieval
+  readonly defaultDenseIndex: LocalKnowledgeDenseIndex
+  readonly defaultRerank: LocalKnowledgeRerank
+  readonly allowedRetrieval: readonly ResolvedLocalKnowledgeRetrieval[]
+  readonly allowedDenseIndexes: readonly Exclude<LocalKnowledgeDenseIndex, 'auto'>[]
   readonly allowedRerank: boolean
   readonly candidateCount: number
   readonly rerankerCandidateCount: number
@@ -196,14 +199,16 @@ export function resolveConfig(config: LocalKnowledgeConfig): ResolvedConfig {
   if (!Number.isSafeInteger(resolved.adjacentChunkCount) || resolved.adjacentChunkCount < 0 || resolved.adjacentChunkCount > 1) {
     throw new TypeError('knowledge-local: adjacentChunkCount must be 0 or 1')
   }
-  if (resolved.defaultRerank === 'on' && !resolved.allowedRerank) {
-    throw new TypeError('knowledge-local: defaultRerank cannot be on when reranking is not allowed')
+  if (resolved.defaultRerank !== 'off' && !resolved.allowedRerank) {
+    throw new TypeError('knowledge-local: defaultRerank cannot be enabled when reranking is not allowed')
   }
   if (!Number.isSafeInteger(resolved.candidateCount) || resolved.candidateCount < 1) {
     throw new TypeError('knowledge-local: candidateCount must be a positive safe integer')
   }
   if (
-    !Number.isSafeInteger(resolved.rerankerCandidateCount)
+    (config.rerankerCandidateCount !== undefined
+      && (!Number.isSafeInteger(config.rerankerCandidateCount) || config.rerankerCandidateCount < 1))
+    || !Number.isSafeInteger(resolved.rerankerCandidateCount)
     || resolved.rerankerCandidateCount < 1
   ) {
     throw new TypeError('knowledge-local: rerankerCandidateCount must be a positive safe integer')

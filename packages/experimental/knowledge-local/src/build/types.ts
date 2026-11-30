@@ -73,7 +73,6 @@ export interface BuildBm25IndexOptions {
   /** JSONL or gzipped JSONL corpus read as a stream. Mutually exclusive with `corpusText`. */
   readonly corpusPath?: string
   readonly corpusSource?: string
-  readonly corpusFormat?: 'generic' | 'scifact' | 'mldr' | 't2ranking'
   readonly outputDir: string
   readonly tokenizer: ChunkTokenizer
   readonly chunking: ChunkingOptions
@@ -118,16 +117,4 @@ export interface BuildDenseIndexOptions {
 /** Complete local index construction inputs. */
 export interface BuildKnowledgeIndexOptions extends BuildBm25IndexOptions {
   readonly dense?: BuildDenseIndexOptions
-}
-
-/** Inputs for deriving a smaller index from the ordinal prefix of an existing Exact index. */
-export interface DeriveKnowledgeIndexOptions extends BuildBm25IndexOptions {
-  /** Format-version-four source index that retains `dense.f32le`. */
-  readonly sourceIndexDir: string
-  /** Dense payloads retained by the derived index. */
-  readonly denseIndex: DenseIndexMode
-  /** Maximum scalar comparisons used only to record the size recommendation. */
-  readonly exactScanMaxElements?: number
-  readonly connectivity?: number
-  readonly expansionAdd?: number
 }

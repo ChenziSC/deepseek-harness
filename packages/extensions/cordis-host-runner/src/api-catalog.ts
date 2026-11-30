@@ -2654,6 +2654,19 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'knowledge',
+    summary: 'Abstract read-only knowledge retrieval service.',
+    description: 'Abstract read-only knowledge retrieval service.',
+    methods: [
+      {
+        signature: 'abstract search(request: KnowledgeSearchRequest, signal?: AbortSignal): Promise<KnowledgeSearchResult>',
+        description: 'Retrieve ranked evidence for one query.',
+        parameters: [{ name: 'request', description: 'validated query text and caller-owned result limit.' }, { name: 'signal', description: 'optional cooperative cancellation signal.' }],
+        returns: 'provider-neutral ranked evidence.',
+      },
+    ],
+  },
+  {
     key: 'liveshareShares',
     summary: 'Owner-only Remote surface over the share-management operations.',
     description: 'Owner-only Remote surface over the share-management operations.\n\nThe Gateway decides each call through remote access, so a `share-viewer` Peer is refused before a method runs; the owner Peer reaches the one implementation that owns each share-management side effect. `create` takes its Session as the `sessionId` of its single request object, so the Session resource kind\'s default resolver names that Session for the call without a reader declared here.',
@@ -9207,6 +9220,30 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'JsonValue',
     declaration: 'export type JsonValue = null | boolean | number | string | JsonValue[] | {\n    [key: string]: JsonValue;\n};',
+  },
+  {
+    name: 'KnowledgeChunkId',
+    declaration: 'export type KnowledgeChunkId = Branded<\'KnowledgeChunkId\'>;',
+  },
+  {
+    name: 'KnowledgeDocumentId',
+    declaration: 'export type KnowledgeDocumentId = Branded<\'KnowledgeDocumentId\'>;',
+  },
+  {
+    name: 'KnowledgeDocumentMetadata',
+    declaration: 'export interface KnowledgeDocumentMetadata {\n    readonly sourceVersion?: string;\n    readonly validFrom?: string;\n    readonly validUntil?: string;\n    readonly supersedes?: KnowledgeDocumentId;\n}',
+  },
+  {
+    name: 'KnowledgeHit',
+    declaration: 'export interface KnowledgeHit extends KnowledgeDocumentMetadata {\n    readonly documentId: KnowledgeDocumentId;\n    readonly chunkId: KnowledgeChunkId;\n    readonly title?: string;\n    readonly sectionPath?: string;\n    readonly text: string;\n    readonly previousText?: string;\n    readonly nextText?: string;\n    readonly source?: string;\n    readonly score: number;\n}',
+  },
+  {
+    name: 'KnowledgeSearchRequest',
+    declaration: 'export interface KnowledgeSearchRequest {\n    readonly query: string;\n    readonly maxResults: number;\n    readonly asOf?: string;\n}',
+  },
+  {
+    name: 'KnowledgeSearchResult',
+    declaration: 'export interface KnowledgeSearchResult {\n    readonly hits: readonly KnowledgeHit[];\n}',
   },
   {
     name: 'KnownSubagentCatalogFields',

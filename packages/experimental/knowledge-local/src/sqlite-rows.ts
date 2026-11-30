@@ -10,7 +10,11 @@ export interface DenseInputRow {
   readonly text: string
 }
 
-/** Validate and project one Dense input query row. */
+/**
+ * Validate and project one Dense input query row.
+ * @param value - raw SQLite row returned by `denseInputs`.
+ * @returns validated ordinal, identifiers, and combined retrieval text.
+ */
 export function denseInputFromRow(value: unknown): DenseInputRow {
   const row = value as Record<string, unknown>
   const ordinal = row['ordinal']

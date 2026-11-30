@@ -1,10 +1,10 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import type { ChunkTokenizer } from '../src/tokenizer.ts'
-import { resolveConfig, type LocalKnowledgeConfig } from '../src/config.ts'
+import { resolveConfig, type LocalKnowledgeConfig, type ResolvedLocalKnowledgeRetrieval } from '../src/config.ts'
 import { DENSE_DIMENSIONS } from '../src/dense.ts'
 import { HnswIndex } from '../src/hnsw.ts'
 import { buildKnowledgeIndex } from '../src/index-builder.ts'
@@ -12,8 +12,8 @@ import { loadKnowledgeIndex } from '../src/index-format.ts'
 import { LocalKnowledge } from '../src/index.ts'
 import { DenseEncoder, type DenseFeatureExtractor } from '../src/model-runtime.ts'
 import { Reranker, type RerankerBackend } from '../src/reranker.ts'
+import { KnowledgeSqliteIndex } from '../src/sqlite-index.ts'
 import { BGE_M3_MODEL_ID, BGE_M3_REVISION } from '../src/tokenizer.ts'
-import type { ResolvedKnowledgeRetrieval } from '@deepseek-ai/dsh-experimental-knowledge'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const temporaryDirectories: string[] = []
@@ -25,7 +25,7 @@ const whitespaceTokenizer: ChunkTokenizer = {
 }
 
 function fixedStrategy(
-  retrieval: ResolvedKnowledgeRetrieval,
+  retrieval: ResolvedLocalKnowledgeRetrieval,
   rerank = false,
 ): Pick<LocalKnowledgeConfig, 'defaultRetrieval' | 'defaultDenseIndex' | 'defaultRerank' | 'allowedRetrieval' | 'allowedDenseIndexes' | 'allowedRerank'> {
   return {
@@ -143,12 +143,34 @@ async function versionedIndex(
   return outputDir
 }
 
-async function versionValidityCorpus(): Promise<readonly Record<string, unknown>[]> {
-  const text = await readFile(
-    new URL('../../../../specs/rag/phase-six/data/version-validity-corpus.jsonl', import.meta.url),
-    'utf8',
-  )
-  return text.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+function versionValidityCorpus(): readonly Record<string, unknown>[] {
+  return [
+    { id: 'a-expired', title: 'Policy history', source: 'fixture', text: 'common expired policy evidence', sourceVersion: '2025.1', validUntil: '2026-01-01T00:00:00Z' },
+    { id: 'b-ending', title: 'Boundary policy', source: 'fixture', text: 'common ending policy evidence', sourceVersion: '2026.1', validUntil: '2026-06-01T00:00:00Z' },
+    { id: 'c-starting', title: 'Boundary policy', source: 'fixture', text: 'common starting policy evidence', sourceVersion: '2026.2', validFrom: '2026-06-01T08:00:00+08:00', supersedes: 'a-expired' },
+    { id: 'd-future', title: 'Future policy', source: 'fixture', text: 'common future policy evidence', sourceVersion: '2027.1', validFrom: '2027-01-01T00:00:00Z' },
+    { id: 'e-unknown', title: 'Unversioned guidance', source: 'fixture', text: 'common unknown validity evidence' },
+    { id: 'f-left-only', title: 'Long-lived policy', source: 'fixture', text: 'common left bounded evidence', validFrom: '2020-01-01T00:00:00Z' },
+    { id: 'g-right-only', title: 'Retiring policy', source: 'fixture', text: 'common right bounded evidence', validUntil: '2030-01-01T00:00:00Z' },
+    { id: 'h-overlap-v1', title: 'Travel policy', source: 'fixture', text: 'common overlapping travel evidence', sourceVersion: '1', validFrom: '2025-01-01T00:00:00Z', validUntil: '2027-01-01T00:00:00Z' },
+    { id: 'i-overlap-v2', title: 'Travel policy', source: 'fixture', text: 'common overlapping travel evidence', sourceVersion: '2', validFrom: '2026-01-01T00:00:00Z', supersedes: 'h-overlap-v1' },
+  ]
+}
+
+async function microBm25Index(): Promise<string> {
+  const outputDir = await mkdtemp(join(tmpdir(), 'dsh-knowledge-micro-'))
+  temporaryDirectories.push(outputDir)
+  await buildKnowledgeIndex({
+    corpusText: [
+      JSON.stringify({ id: 'photosynthesis', title: 'Photosynthesis', text: 'Photosynthesis converts light energy into chemical energy in plants.' }),
+      JSON.stringify({ id: 'mitochondria', title: 'Mitochondria', text: 'Mitochondria generate most of the chemical energy needed to power a cell.' }),
+    ].join('\n'),
+    outputDir,
+    tokenizer: whitespaceTokenizer,
+    analyzer: 'english-v1',
+    chunking: { maxTokens: 64, overlapTokens: 0 },
+  })
+  return outputDir
 }
 
 afterEach(async () => {
@@ -176,7 +198,6 @@ describe('LocalKnowledge model-backed modes', () => {
     })
 
     await expect(context.knowledge.search({ query: 'alpha', maxResults: 1 })).resolves.toMatchObject({
-      strategy: { retrieval: 'dense', denseIndex: 'hnsw', rerank: false },
       hits: [{ documentId: 'doc-a' }],
     })
     await expect(context.knowledge.search({ query: 'alpha', maxResults: 1 })).resolves.toMatchObject({
@@ -314,7 +335,7 @@ describe('LocalKnowledge model-backed modes', () => {
     const context = new Context()
     contexts.push(context)
     await context.plugin(TestKnowledge, {
-      indexDir: join(process.cwd(), 'examples/rag-knowledge/index'),
+      indexDir: await microBm25Index(),
       ...fixedStrategy('bm25'),
       candidateCount: 2,
     })
@@ -328,7 +349,7 @@ describe('LocalKnowledge model-backed modes', () => {
     const context = new Context()
     contexts.push(context)
     await context.plugin(LocalKnowledge, {
-      indexDir: join(process.cwd(), 'examples/rag-knowledge/index'),
+      indexDir: await microBm25Index(),
       ...fixedStrategy('bm25'),
       candidateCount: 2,
     })
@@ -349,7 +370,7 @@ describe('LocalKnowledge model-backed modes', () => {
     ['dense', 'hnsw'],
     ['hybrid', 'exact'],
   ] as const)('filters %s/%s candidates at one inclusive-exclusive instant', async (retrieval, denseIndex) => {
-    const indexDir = await versionedIndex(await versionValidityCorpus())
+    const indexDir = await versionedIndex(versionValidityCorpus())
     class TestKnowledge extends LocalKnowledge {
       protected override createDenseEncoder(): Promise<DenseEncoder> {
         return Promise.resolve(queryEncoder(0))
@@ -394,7 +415,7 @@ describe('LocalKnowledge model-backed modes', () => {
     const context = new Context()
     contexts.push(context)
     await context.plugin(LocalKnowledge, {
-      indexDir: await versionedIndex(await versionValidityCorpus(), 'exact'),
+      indexDir: await versionedIndex(versionValidityCorpus(), 'exact'),
       ...fixedStrategy('bm25'),
       candidateCount: 9,
     })
@@ -661,7 +682,7 @@ describe('LocalKnowledge model-backed modes', () => {
   it('rejects index and provider configuration mismatches at activation', async () => {
     for (const config of [
       {
-        indexDir: join(process.cwd(), 'examples/rag-knowledge/index'),
+        indexDir: await microBm25Index(),
         ...fixedStrategy('dense'),
         candidateCount: 2,
         modelCacheDir: '/cache',
@@ -691,19 +712,18 @@ describe('LocalKnowledge model-backed modes', () => {
     const context = new Context()
     contexts.push(context)
     await context.plugin(TestKnowledge, {
-      indexDir: join(process.cwd(), 'examples/rag-knowledge/index'),
+      indexDir: await microBm25Index(),
       ...fixedStrategy('bm25', true),
       modelCacheDir: '/cache',
       candidateCount: 2,
     })
     await expect(context.knowledge.search({ query: 'absent-term', maxResults: 1 })).resolves.toEqual({
       hits: [],
-      strategy: { retrieval: 'bm25', rerank: false },
     })
     expect(rerankerLoads).toBe(0)
   })
 
-  it('uses candidate ambiguity for adaptive reranking', async () => {
+  it('uses deployment-configured adaptive reranking based on candidate score gap', async () => {
     let rerankerLoads = 0
     class TestKnowledge extends LocalKnowledge {
       protected override createDenseEncoder(): Promise<DenseEncoder> {
@@ -720,17 +740,14 @@ describe('LocalKnowledge model-backed modes', () => {
     await context.plugin(TestKnowledge, {
       indexDir: await denseIndex(),
       ...fixedStrategy('dense', true),
-      defaultRerank: 'off',
+      defaultRerank: 'auto',
       modelCacheDir: '/cache',
       candidateCount: 2,
       adaptiveRerankMinScoreGapRatio: 0.15,
     })
 
-    await expect(context.knowledge.search({
-      query: 'clear winner',
-      maxResults: 2,
-      strategy: { rerank: 'auto' },
-    })).resolves.toMatchObject({ strategy: { rerank: false } })
+    const clear = await context.knowledge.search({ query: 'clear winner', maxResults: 2 })
+    expect(clear.hits.map(hit => hit.documentId)).toEqual(['doc-a', 'doc-b'])
     expect(rerankerLoads).toBe(0)
 
     class AmbiguousKnowledge extends TestKnowledge {
@@ -743,16 +760,13 @@ describe('LocalKnowledge model-backed modes', () => {
     await ambiguousContext.plugin(AmbiguousKnowledge, {
       indexDir: await denseIndex(),
       ...fixedStrategy('dense', true),
-      defaultRerank: 'off',
+      defaultRerank: 'auto',
       modelCacheDir: '/cache',
       candidateCount: 2,
       adaptiveRerankMinScoreGapRatio: 0.15,
     })
-    await expect(ambiguousContext.knowledge.search({
-      query: 'ambiguous',
-      maxResults: 2,
-      strategy: { rerank: 'auto' },
-    })).resolves.toMatchObject({ strategy: { rerank: true } })
+    const ambiguous = await ambiguousContext.knowledge.search({ query: 'ambiguous', maxResults: 2 })
+    expect(ambiguous.hits.map(hit => hit.documentId)).toEqual(['doc-b', 'doc-a'])
     expect(rerankerLoads).toBe(1)
   })
 
@@ -900,7 +914,7 @@ describe('LocalKnowledge model-backed modes', () => {
     }
     const context = new Context()
     await context.plugin(TestKnowledge, {
-      indexDir: join(process.cwd(), 'examples/rag-knowledge/index'),
+      indexDir: await microBm25Index(),
       ...fixedStrategy('bm25', true),
       modelCacheDir: '/cache',
       candidateCount: 2,
@@ -936,7 +950,8 @@ describe('LocalKnowledge model-backed modes', () => {
     [{ indexDir: './index', adjacentChunkCount: 2 }, 'adjacentChunkCount must be 0 or 1'],
     [{ indexDir: './index', defaultRetrieval: 'dense', allowedRetrieval: ['dense'], allowedDenseIndexes: [] }, 'allowedDenseIndexes must contain at least one value'],
     [{ indexDir: './index', defaultRetrieval: 'dense', defaultDenseIndex: 'exact', allowedRetrieval: ['dense'], allowedDenseIndexes: ['hnsw'] }, 'defaultDenseIndex must be auto or included'],
-    [{ indexDir: './index', defaultRerank: 'on', allowedRerank: false }, 'defaultRerank cannot be on'],
+    [{ indexDir: './index', defaultRerank: 'on', allowedRerank: false }, 'defaultRerank cannot be enabled'],
+    [{ indexDir: './index', defaultRerank: 'auto', allowedRerank: false }, 'defaultRerank cannot be enabled'],
     [{ indexDir: './index', candidateCount: 0 }, 'candidateCount must be a positive safe integer'],
     [{ indexDir: './index', candidateCount: 1.5 }, 'candidateCount must be a positive safe integer'],
     [{ indexDir: './index', rerankerCandidateCount: 0 }, 'rerankerCandidateCount must be a positive safe integer'],
@@ -1066,7 +1081,7 @@ describe('LocalKnowledge model-backed modes', () => {
     })
 
     await expect(context.knowledge.search({ query: 'alpha', maxResults: 1 })).resolves.toMatchObject({
-      strategy: { retrieval: 'dense', denseIndex: 'exact', rerank: false },
+      hits: [{ documentId: 'doc-b' }],
     })
   })
 
@@ -1100,47 +1115,105 @@ describe('LocalKnowledge model-backed modes', () => {
 
     const result = await context.knowledge.search({ query: 'alpha', maxResults: 2 })
     expect(result.hits.map(hit => hit.documentId)).toEqual(expected)
-    expect(result.strategy).toEqual({
-      retrieval: mode,
-      ...(mode === 'bm25' ? {} : { denseIndex: 'exact' }),
-      rerank,
-    })
     expect(rerankerLoads).toBe(rerank ? 1 : 0)
   })
 
-  it('applies request strategy within the configured allowed set', async () => {
-    class TestKnowledge extends LocalKnowledge {
+  it('preserves boundary characters on non-overlapping adjacent chunks', async () => {
+    const indexDir = await bm25Index('Alpha beta plant\n\ntrees grow quickly\n\nyielding shade', 3, 0)
+    const context = new Context()
+    contexts.push(context)
+    await context.plugin(LocalKnowledge, {
+      indexDir,
+      ...fixedStrategy('bm25'),
+      candidateCount: 5,
+      adjacentChunkCount: 1,
+    })
+
+    const result = await context.knowledge.search({ query: 'trees', maxResults: 1 })
+    expect(result.hits[0]).toMatchObject({
+      text: 'trees grow quickly',
+      previousText: 'Alpha beta plant',
+      nextText: 'yielding shade',
+    })
+  })
+
+  it('skips full-table eligibleOrdinals scans for unbounded indexes and HNSW queries', async () => {
+    const scanSpy = vi.spyOn(KnowledgeSqliteIndex.prototype, 'eligibleOrdinals')
+    const bm25Ctx = new Context()
+    contexts.push(bm25Ctx)
+    await bm25Ctx.plugin(LocalKnowledge, {
+      indexDir: await microBm25Index(),
+      ...fixedStrategy('bm25'),
+      candidateCount: 2,
+    })
+    await bm25Ctx.knowledge.search({ query: 'photosynthesis', maxResults: 1 })
+    expect(scanSpy).not.toHaveBeenCalled()
+
+    class HnswKnowledge extends LocalKnowledge {
       protected override createDenseEncoder(): Promise<DenseEncoder> {
-        return Promise.resolve(queryEncoder(1))
+        return Promise.resolve(queryEncoder(0))
+      }
+    }
+    const hnswCtx = new Context()
+    contexts.push(hnswCtx)
+    await hnswCtx.plugin(HnswKnowledge, {
+      indexDir: await versionedIndex(versionValidityCorpus(), 'hnsw'),
+      defaultRetrieval: 'dense',
+      defaultDenseIndex: 'hnsw',
+      defaultRerank: 'off',
+      allowedRetrieval: ['dense'],
+      allowedDenseIndexes: ['hnsw'],
+      allowedRerank: false,
+      modelCacheDir: '/cache',
+      candidateCount: 7,
+    })
+    const hnswResult = await hnswCtx.knowledge.search({
+      query: 'common',
+      maxResults: 7,
+      asOf: '2026-06-01T00:00:00Z',
+    })
+    expect(hnswResult.hits.length).toBeGreaterThan(0)
+    expect(scanSpy).not.toHaveBeenCalled()
+  })
+
+  it('waits for active in-flight inference to settle before disposing the encoder', async () => {
+    let releaseEmbed: (() => void) | undefined
+    let encoderDisposed = false
+    const encoder = new DenseEncoder({
+      extract: texts => new Promise((resolve) => {
+        releaseEmbed = () => {
+          expect(encoderDisposed).toBe(false)
+          resolve({ type: 'float32', dims: [texts.length, DENSE_DIMENSIONS], data: unitRows(texts.length, 0) })
+        }
+      }),
+      dispose: () => {
+        encoderDisposed = true
+        return Promise.resolve()
+      },
+    }, 512)
+    class SlowInferenceKnowledge extends LocalKnowledge {
+      protected override createDenseEncoder(): Promise<DenseEncoder> {
+        return Promise.resolve(encoder)
       }
     }
     const context = new Context()
-    contexts.push(context)
-    await context.plugin(TestKnowledge, {
+    await context.plugin(SlowInferenceKnowledge, {
       indexDir: await denseIndex(),
-      defaultRetrieval: 'hybrid',
-      defaultDenseIndex: 'auto',
-      defaultRerank: 'off',
-      allowedRetrieval: ['bm25', 'dense', 'hybrid'],
-      allowedDenseIndexes: ['exact'],
-      allowedRerank: false,
-      modelCacheDir: '/unused-test-cache',
+      ...fixedStrategy('dense'),
+      modelCacheDir: '/cache',
       candidateCount: 2,
     })
 
-    await expect(context.knowledge.search({
-      query: 'alpha',
-      maxResults: 1,
-      strategy: { retrieval: 'dense', denseIndex: 'exact', rerank: 'off' },
-    })).resolves.toMatchObject({
-      strategy: { retrieval: 'dense', denseIndex: 'exact', rerank: false },
-      hits: [{ documentId: 'doc-b' }],
-    })
-    await expect(context.knowledge.search({
-      query: 'alpha',
-      maxResults: 1,
-      strategy: { retrieval: 'bm25', rerank: 'on' },
-    })).rejects.toMatchObject({ code: 'KNOWLEDGE_STRATEGY_NOT_ALLOWED' })
+    const search = context.knowledge.search({ query: 'alpha', maxResults: 1 })
+    await Promise.resolve()
+    await Promise.resolve()
+    const disposing = context.fiber.dispose()
+    await Promise.resolve()
+    expect(encoderDisposed).toBe(false)
+    releaseEmbed?.()
+    await disposing
+    expect(encoderDisposed).toBe(true)
+    await expect(search).rejects.toThrow('closed')
   })
 
   it('shares reranker loads and retries after a failed load', async () => {

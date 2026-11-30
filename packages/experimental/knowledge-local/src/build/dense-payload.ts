@@ -1,4 +1,4 @@
-/** Dense payload planning, encoding, cache import, and Exact-prefix reuse. */
+/** Dense payload planning, encoding, and Exact-index vector cache import. */
 
 import { open, type FileHandle } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
@@ -10,7 +10,6 @@ import {
 } from '../hnsw.ts'
 import { loadKnowledgeIndex, type DenseIndexManifest } from '../index-format.ts'
 import { BGE_DENSE_MODEL_FILE, BGE_QUERY_PREFIX, DEFAULT_DENSE_MAX_TOKENS } from '../model-runtime.ts'
-import type { KnowledgeSqliteIndex } from '../sqlite-index.ts'
 import type { KnowledgeSqliteWriter } from '../sqlite-writer.ts'
 import {
   DENSE_ENCODING_IMPLEMENTATION_VERSION,
@@ -23,7 +22,6 @@ import type {
   DenseIndexBuildPlan,
   DenseIndexMode,
   DenseIndexRequest,
-  DeriveKnowledgeIndexOptions,
 } from './types.ts'
 
 /** Default maximum scalar comparisons selected for Exact Dense retrieval. */
@@ -37,6 +35,10 @@ function denseBytes(vectors: Float32Array): Buffer {
   return data
 }
 
+/**
+ * Validate Dense embedding and index storage options before construction starts.
+ * @param options - caller-supplied Dense build configuration.
+ */
 export function validateDenseOptions(options: BuildDenseIndexOptions): void {
   if (!Number.isSafeInteger(options.batchSize) || options.batchSize < 1) {
     throw new TypeError('knowledge-local: Dense batchSize must be a positive safe integer')
@@ -77,14 +79,6 @@ function validateDenseStorageOptions(exactScanMaxElements: number, connectivity:
   }
 }
 
-export function validateDeriveOptions(options: DeriveKnowledgeIndexOptions): void {
-  validateDenseStorageOptions(
-    options.exactScanMaxElements ?? DEFAULT_EXACT_SCAN_MAX_ELEMENTS,
-    options.connectivity ?? DEFAULT_HNSW_CONNECTIVITY,
-    options.expansionAdd ?? DEFAULT_HNSW_EXPANSION_ADD,
-  )
-}
-
 /**
  * Resolve the storage recommendation from the completed chunk count.
  * @param documentCount - source documents stored in SQLite.
@@ -107,6 +101,16 @@ export function createDenseIndexBuildPlan(
   )
 }
 
+/**
+ * Compute Dense scan element counts, storage estimates, and Exact/HNSW recommendation.
+ * @param documentCount - number of staged source documents.
+ * @param chunkCount - number of chunks to embed.
+ * @param dimensions - embedding vector width.
+ * @param exactScanMaxElements - threshold above which HNSW is recommended.
+ * @param requestedIndex - caller-selected index mode or `auto`.
+ * @param connectivity - HNSW graph degree parameter.
+ * @returns immutable build plan with byte estimates and recommendation.
+ */
 export function denseIndexBuildPlan(
   documentCount: number,
   chunkCount: number,
@@ -133,6 +137,12 @@ export function denseIndexBuildPlan(
   }
 }
 
+/**
+ * Resolve the final Dense payload mode from the build plan and optional interactive selector.
+ * @param plan - computed Dense build plan.
+ * @param selectIndex - optional interactive selector invoked when `requestedIndex` is `auto`.
+ * @returns concrete Dense payload mode (`exact`, `hnsw`, or `both`).
+ */
 export async function resolveDenseIndexMode(
   plan: DenseIndexBuildPlan,
   selectIndex: BuildDenseIndexOptions['selectIndex'],
@@ -145,6 +155,11 @@ export async function resolveDenseIndexMode(
   return selected
 }
 
+/**
+ * Build the content-addressed vector cache configuration identity from build options.
+ * @param options - validated Dense build options.
+ * @returns normalized cache configuration covering model, pooling, dimensions, and limits.
+ */
 export function vectorCacheConfig(options: BuildDenseIndexOptions): DenseVectorCacheConfig {
   return {
     modelId: options.modelId,
@@ -174,6 +189,17 @@ interface MutableDenseVectorBuildStats {
   }
 }
 
+/**
+ * Encode missing chunks, populate the vector cache, and write Exact and/or HNSW payloads.
+ * @param exactFile - open `dense.f32le` handle when Exact vectors are retained.
+ * @param writer - SQLite writer supplying ordered Dense inputs.
+ * @param chunkCount - expected total chunk count.
+ * @param options - validated Dense build configuration.
+ * @param hnsw - optional USearch builder when an HNSW graph is retained.
+ * @param cache - optional reusable SQLite vector cache.
+ * @param cacheConfig - normalized vector cache configuration.
+ * @returns cache reuse counts and per-phase timings.
+ */
 export async function writeDenseVectors(
   exactFile: FileHandle | undefined,
   writer: KnowledgeSqliteWriter,
@@ -293,6 +319,14 @@ function assertImportConfiguration(source: DenseIndexManifest, config: DenseVect
   }
 }
 
+/**
+ * Prefill a vector cache from an existing verified format-four Exact index.
+ * @param cache - target vector cache receiving imported entries.
+ * @param config - expected Dense encoding configuration.
+ * @param sourceIndexDir - read-only source index directory.
+ * @param batchSize - maximum rows read per batch.
+ * @returns number of newly inserted vector cache entries.
+ */
 export async function importExactVectors(
   cache: DenseVectorCache,
   config: DenseVectorCacheConfig,
@@ -338,43 +372,4 @@ export async function importExactVectors(
     await sourceFile?.close()
     source.sqlite.close()
   }
-}
-
-export async function writeDerivedDenseVectors(
-  sourceFile: FileHandle,
-  sourceSqlite: KnowledgeSqliteIndex,
-  exactFile: FileHandle | undefined,
-  writer: KnowledgeSqliteWriter,
-  chunkCount: number,
-  dimensions: number,
-  batchSize: number,
-  hnsw: HnswBuilder | undefined,
-): Promise<void> {
-  let writtenRows = 0
-  for (;;) {
-    const targetRows = writer.denseInputs(writtenRows - 1, batchSize)
-    if (targetRows.length === 0) break
-    const sourceRows = sourceSqlite.denseInputs(writtenRows - 1, batchSize)
-    for (const [index, targetRow] of targetRows.entries()) {
-      const sourceRow = sourceRows[index]
-      if (
-        sourceRow === undefined
-        /* v8 ignore next -- both validated SQLite queries return the requested consecutive ordinal range. */
-        || sourceRow.ordinal !== targetRow.ordinal
-        || sourceRow.chunkId !== targetRow.chunkId
-        || sourceRow.documentId !== targetRow.documentId
-        || sourceRow.text !== targetRow.text
-      ) {
-        throw new TypeError(
-          `knowledge-local: target Dense input at ordinal ${targetRow.ordinal} does not match the source index prefix`,
-        )
-      }
-    }
-    const batch = await readExactVectorBatch(sourceFile, writtenRows, targetRows.length, dimensions)
-    if (exactFile !== undefined) await exactFile.write(batch.bytes)
-    hnsw?.add(writtenRows, batch.vectors)
-    writtenRows += targetRows.length
-  }
-  /* v8 ignore next -- denseInputs reads every consecutive ordinal from the just-built owned SQLite table. */
-  if (writtenRows !== chunkCount) throw new TypeError('knowledge-local: derived Dense row count does not match SQLite chunks')
 }

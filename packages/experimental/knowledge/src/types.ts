@@ -26,18 +26,6 @@ export function KnowledgeChunkId(value: string): KnowledgeChunkId {
   return value as KnowledgeChunkId
 }
 
-/** Provider-neutral recall preference requested for one search. */
-export type KnowledgeRetrieval = 'auto' | 'bm25' | 'dense' | 'hybrid'
-
-/** Concrete recall algorithm executed by a provider. */
-export type ResolvedKnowledgeRetrieval = Exclude<KnowledgeRetrieval, 'auto'>
-
-/** Provider-neutral Dense index preference requested for one search. */
-export type KnowledgeDenseIndex = 'auto' | 'exact' | 'hnsw'
-
-/** Provider-neutral reranking preference requested for one search. */
-export type KnowledgeRerank = 'auto' | 'on' | 'off'
-
 /** Optional source-owned version and validity metadata for one document. */
 export interface KnowledgeDocumentMetadata {
   /** Opaque version label supplied by the source system. */
@@ -50,34 +38,12 @@ export interface KnowledgeDocumentMetadata {
   readonly supersedes?: KnowledgeDocumentId
 }
 
-/** Optional high-level retrieval choices for one search. */
-export interface KnowledgeSearchStrategy {
-  /** Recall preference; `auto` lets the provider route the query. */
-  readonly retrieval?: KnowledgeRetrieval
-  /** Dense index preference; meaningful only for Dense and Hybrid recall. */
-  readonly denseIndex?: KnowledgeDenseIndex
-  /** Reranking preference; `auto` uses the provider default. */
-  readonly rerank?: KnowledgeRerank
-}
-
-/** High-level retrieval choices executed by a provider. */
-export interface ResolvedKnowledgeSearchStrategy {
-  /** Recall algorithm used for this result. */
-  readonly retrieval: ResolvedKnowledgeRetrieval
-  /** Dense index used by Dense or Hybrid recall. */
-  readonly denseIndex?: Exclude<KnowledgeDenseIndex, 'auto'>
-  /** Whether neural reranking was applied. */
-  readonly rerank: boolean
-}
-
 /** One provider-neutral retrieval request. */
 export interface KnowledgeSearchRequest {
   /** Non-empty natural-language query. */
   readonly query: string
   /** Maximum number of ranked hits the provider may return. */
   readonly maxResults: number
-  /** Optional high-level retrieval choices interpreted by the provider. */
-  readonly strategy?: KnowledgeSearchStrategy
   /** Optional RFC 3339 instant used for validity filtering at a requested time. */
   readonly asOf?: string
 }
@@ -108,6 +74,4 @@ export interface KnowledgeHit extends KnowledgeDocumentMetadata {
 export interface KnowledgeSearchResult {
   /** Hits in final descending rank order. */
   readonly hits: readonly KnowledgeHit[]
-  /** High-level retrieval choices executed for this result. */
-  readonly strategy: ResolvedKnowledgeSearchStrategy
 }

@@ -2,7 +2,7 @@
 
 English | [中文](knowledge.zh.md)
 
-The experimental knowledge seam exposes read-only ranked retrieval through `ctx.knowledge`. [`@deepseek-ai/dsh-experimental-knowledge`](../../packages/experimental/knowledge) defines the service and provider-neutral values, [`@deepseek-ai/dsh-experimental-knowledge-local`](../../packages/experimental/knowledge-local) provides local retrieval, and [`@deepseek-ai/dsh-experimental-tool-knowledge`](../../packages/experimental/tool-knowledge) exposes the model-facing tool.
+The experimental knowledge seam exposes read-only ranked retrieval through `ctx.knowledge`. [`@deepseek-ai/dsh-knowledge`](../../packages/experimental/knowledge) defines the service and provider-neutral values, [`@deepseek-ai/dsh-knowledge-local`](../../packages/experimental/knowledge-local) provides local retrieval, and [`@deepseek-ai/dsh-tool-knowledge`](../../packages/experimental/tool-knowledge) exposes the model-facing tool.
 
 Source: [`packages/experimental/knowledge/src/types.ts`](../../packages/experimental/knowledge/src/types.ts)
 
@@ -20,29 +20,9 @@ type KnowledgeDocumentId = Branded<'KnowledgeDocumentId'>
 type KnowledgeChunkId = Branded<'KnowledgeChunkId'>
 ```
 
-## Search strategy
+## Document metadata
 
-Callers may request only provider-neutral choices. The provider applies its allowed sets and defaults, resolves `auto`, and returns the strategy it actually executed. Dense index details are absent from a resolved BM25 strategy.
-
-```ts type-equiv
-/** Provider-neutral recall preference requested for one search. */
-type KnowledgeRetrieval = 'auto' | 'bm25' | 'dense' | 'hybrid'
-```
-
-```ts type-equiv
-/** Concrete recall algorithm executed by a provider. */
-type ResolvedKnowledgeRetrieval = Exclude<KnowledgeRetrieval, 'auto'>
-```
-
-```ts type-equiv
-/** Provider-neutral Dense index preference requested for one search. */
-type KnowledgeDenseIndex = 'auto' | 'exact' | 'hnsw'
-```
-
-```ts type-equiv
-/** Provider-neutral reranking preference requested for one search. */
-type KnowledgeRerank = 'auto' | 'on' | 'off'
-```
+Optional source-owned metadata records a document version, its inclusive start time, its exclusive end time, and any direct replacement link.
 
 ```ts type-equiv
 /** Optional source-owned version and validity metadata for one document. */
@@ -58,33 +38,9 @@ interface KnowledgeDocumentMetadata {
 }
 ```
 
-```ts type-equiv
-/** Optional high-level retrieval choices for one search. */
-interface KnowledgeSearchStrategy {
-  /** Recall preference; `auto` lets the provider route the query. */
-  readonly retrieval?: KnowledgeRetrieval
-  /** Dense index preference; meaningful only for Dense and Hybrid recall. */
-  readonly denseIndex?: KnowledgeDenseIndex
-  /** Reranking preference; `auto` uses the provider default. */
-  readonly rerank?: KnowledgeRerank
-}
-```
-
-```ts type-equiv
-/** High-level retrieval choices executed by a provider. */
-interface ResolvedKnowledgeSearchStrategy {
-  /** Recall algorithm used for this result. */
-  readonly retrieval: ResolvedKnowledgeRetrieval
-  /** Dense index used by Dense or Hybrid recall. */
-  readonly denseIndex?: Exclude<KnowledgeDenseIndex, 'auto'>
-  /** Whether neural reranking was applied. */
-  readonly rerank: boolean
-}
-```
-
 ## Search request
 
-The caller supplies a non-empty natural-language query, the maximum number of ranked hits, optional high-level retrieval choices, and optionally an explicit RFC 3339 instant for historical validity filtering. Providers reject invalid or disallowed requests through the error codes documented by the [Service Definition README](../../packages/experimental/knowledge/README.md).
+The caller supplies a non-empty natural-language query, the maximum number of ranked hits, and optionally an explicit RFC 3339 instant for historical validity filtering. Retrieval algorithms, index layout, and reranking policy remain deployment-owned inside the provider. Providers reject invalid requests through the error codes documented by the [Service Definition README](../../packages/experimental/knowledge/README.md).
 
 ```ts type-equiv
 /** One provider-neutral retrieval request. */
@@ -93,8 +49,6 @@ interface KnowledgeSearchRequest {
   readonly query: string
   /** Maximum number of ranked hits the provider may return. */
   readonly maxResults: number
-  /** Optional high-level retrieval choices interpreted by the provider. */
-  readonly strategy?: KnowledgeSearchStrategy
   /** Optional RFC 3339 instant used for validity filtering at a requested time. */
   readonly asOf?: string
 }
@@ -133,8 +87,6 @@ interface KnowledgeHit extends KnowledgeDocumentMetadata {
 interface KnowledgeSearchResult {
   /** Hits in final descending rank order. */
   readonly hits: readonly KnowledgeHit[]
-  /** High-level retrieval choices executed for this result. */
-  readonly strategy: ResolvedKnowledgeSearchStrategy
 }
 ```
 

@@ -2663,6 +2663,89 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-jobs-local -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-knowledge-local -->
+<a id="deepseek-aidsh-knowledge-local"></a>
+
+## `@deepseek-ai/dsh-knowledge-local`
+
+- `source`: [`packages/experimental/knowledge-local/src/index.ts:37`](../packages/experimental/knowledge-local/src/index.ts)
+
+```ts config-catalog
+/** Loader configuration for local BM25, Dense, and Hybrid retrieval. */
+export type Config = LocalKnowledgeConfig
+
+/** Local BM25, Dense, and Hybrid retrieval configuration. */
+export interface LocalKnowledgeConfig {
+  /** Directory containing one completed immutable index. */
+  indexDir: string
+  /** Recompute all payload hashes during activation instead of checking sizes only. */
+  verifyPayloadHashes?: boolean
+  /** Recall mode used for searches; `auto` routes exact identifiers to BM25 and other queries to Dense. */
+  defaultRetrieval?: LocalKnowledgeRetrieval
+  /** Dense index preference used for Dense and Hybrid searches; `auto` follows the index manifest. */
+  defaultDenseIndex?: LocalKnowledgeDenseIndex
+  /** Reranking mode used for searches; `auto` applies reranking when the top-two recall gap is below `adaptiveRerankMinScoreGapRatio`. */
+  defaultRerank?: LocalKnowledgeRerank
+  /** Concrete recall algorithms this deployment permits automatic routing or defaults to use. */
+  allowedRetrieval?: ResolvedLocalKnowledgeRetrieval[]
+  /** Concrete Dense indexes this deployment permits. */
+  allowedDenseIndexes?: Array<Exclude<LocalKnowledgeDenseIndex, 'auto'>>
+  /** Whether cross-encoder reranking is enabled for this deployment. */
+  allowedRerank?: boolean
+  /** Number of candidates retained before the caller result limit is applied. */
+  candidateCount?: number
+  /** Maximum leading recall candidates submitted to the reranker. */
+  rerankerCandidateCount?: number
+  /** Normalized top-two score gap at or above which adaptive reranking is skipped. */
+  adaptiveRerankMinScoreGapRatio?: number
+  /** Number of same-document chunks attached before and after each ranked match. */
+  adjacentChunkCount?: number
+  /** Reciprocal Rank Fusion constant used by Hybrid mode. */
+  rrfK?: number
+  /** Explicit Transformers.js cache required by Dense, Hybrid, and reranked modes. */
+  modelCacheDir?: string
+  /** Dense embedding model repository. */
+  denseModelId?: string
+  /** Full immutable Dense model revision. */
+  denseModelRevision?: string
+  /** Dense ONNX model data type. */
+  denseDtype?: 'q8'
+  /** Fixed ONNX file identity recorded in the index. */
+  denseModelFile?: typeof BGE_DENSE_MODEL_FILE
+  /** Embedding width expected from the configured model. */
+  denseDimensions?: number
+  /** Text prepended to each Dense query. */
+  denseQueryPrefix?: string
+  /** HNSW query expansion used for each native search. */
+  hnswExpansionSearch?: number
+  /** Maximum model tokens for one Dense input. */
+  denseMaxTokens?: number
+  /** Cross-encoder reranker model repository. */
+  rerankerModelId?: string
+  /** Full immutable reranker model revision. */
+  rerankerModelRevision?: string
+  /** Reranker ONNX model data type. */
+  rerankerDtype?: 'q8'
+  /** Number of candidate pairs submitted per reranker inference. */
+  rerankerBatchSize?: number
+  /** Maximum model tokens for one reranker text pair. */
+  rerankerMaxTokens?: number
+}
+
+/** Recall mode configured for local retrieval. */
+export type LocalKnowledgeRetrieval = 'auto' | 'bm25' | 'dense' | 'hybrid'
+
+/** Dense index preference configured for local retrieval. */
+export type LocalKnowledgeDenseIndex = 'auto' | 'exact' | 'hnsw'
+
+/** Reranking mode configured for local retrieval. */
+export type LocalKnowledgeRerank = 'auto' | 'on' | 'off'
+
+/** Concrete recall algorithm executed by the local provider. */
+export type ResolvedLocalKnowledgeRetrieval = Exclude<LocalKnowledgeRetrieval, 'auto'>
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-knowledge-local -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-linear -->
 <a id="deepseek-aidsh-linear"></a>
 
@@ -5422,6 +5505,37 @@ export type CompletionDelivery = 'quiet' | 'wakeup'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-jobs -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-knowledge -->
+<a id="deepseek-aidsh-tool-knowledge"></a>
+
+## `@deepseek-ai/dsh-tool-knowledge`
+
+- `inject`: `knowledge` · `tools` · `systemPrompt`
+- `source`: [`packages/experimental/tool-knowledge/src/index.ts:28`](../packages/experimental/tool-knowledge/src/index.ts)
+
+```ts config-catalog
+/** Deployment-owned bounds for `knowledge_search`. */
+export interface Config {
+  /** Whether to register the tool and its prompt guidance. */
+  enabled?: boolean
+  /** Maximum evidence items requested from the provider. */
+  maxResults?: number
+  /** Maximum query length in Unicode code points. */
+  queryMaxChars?: number
+  /** Maximum rendered length of one evidence item. */
+  hitMaxChars?: number
+  /** Maximum rendered length of the complete tool result. */
+  outputMaxChars?: number
+  /** Maximum rendered length of all successful results in one agent turn. */
+  turnOutputMaxChars?: number
+  /** Cooperative tool deadline in milliseconds. */
+  timeoutMs?: number
+  /** Maximum model-driven searches allowed in one agent turn. */
+  maxSearchesPerTurn?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-knowledge -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-lsp -->
 <a id="deepseek-aidsh-tool-lsp"></a>
 
@@ -6329,6 +6443,7 @@ Abstract service classes — a deployment loads a concrete implementation packag
 | `@deepseek-ai/dsh-fs` | `FileSystem` | — | [`packages/fs/fs/src/index.ts`](../packages/fs/fs/src/index.ts) |
 | `@deepseek-ai/dsh-host-directory-picker` | `DirectoryPicker` | — | [`packages/host/directory-picker/src/index.ts`](../packages/host/directory-picker/src/index.ts) |
 | `@deepseek-ai/dsh-jobs` | `JobRegistry` | — | [`packages/jobs/jobs/src/index.ts`](../packages/jobs/jobs/src/index.ts) |
+| `@deepseek-ai/dsh-knowledge` | `Knowledge` | — | [`packages/experimental/knowledge/src/index.ts`](../packages/experimental/knowledge/src/index.ts) |
 | `@deepseek-ai/dsh-ptc-runtime` | `PtcRuntime` | — | [`packages/ptc-runtime/ptc-runtime/src/index.ts`](../packages/ptc-runtime/ptc-runtime/src/index.ts) |
 | `@deepseek-ai/dsh-sandbox` | `SandboxProvider` | — | [`packages/sandbox/sandbox/src/index.ts`](../packages/sandbox/sandbox/src/index.ts) |
 | `@deepseek-ai/dsh-session-persistence` | `SessionPersistence` | — | [`packages/session/session-persistence/src/index.ts`](../packages/session/session-persistence/src/index.ts) |

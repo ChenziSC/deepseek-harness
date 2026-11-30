@@ -1,6 +1,6 @@
 /** Exact dense-vector validation and retrieval. */
 
-import { KnowledgeError } from '@deepseek-ai/dsh-experimental-knowledge'
+import { KnowledgeError } from '@deepseek-ai/dsh-knowledge'
 import { compareCodePoints } from './ordering.ts'
 
 /** Embedding width of the second-phase BGE-M3 default. */

@@ -5,13 +5,10 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
-import { KnowledgeChunkId, KnowledgeDocumentId } from '@deepseek-ai/dsh-experimental-knowledge'
+import { KnowledgeChunkId, KnowledgeDocumentId } from '@deepseek-ai/dsh-knowledge'
 import type { ChunkTokenizer } from '../src/tokenizer.ts'
 import { DENSE_DIMENSIONS } from '../src/dense.ts'
-import {
-  buildKnowledgeIndex,
-  deriveKnowledgeIndexFromExact,
-} from '../src/index-builder.ts'
+import { buildKnowledgeIndex } from '../src/index-builder.ts'
 import { createDenseIndexBuildPlan } from '../src/build/dense-payload.ts'
 import type {
   DenseVectorBuildStats,
@@ -319,12 +316,11 @@ describe('SQLite index construction', () => {
   it('streams a gzipped corpus without an expanded temporary copy', async () => {
     const root = await temporaryDirectory()
     const corpusPath = join(root, 'corpus.jsonl.gz')
-    const corpusText = '{"docid":"doc","text":"long document"}\n'
+    const corpusText = '{"id":"doc","text":"long document"}\n'
     await writeFile(corpusPath, gzipSync(corpusText))
     const outputDir = join(root, 'index')
     const manifest = await buildKnowledgeIndex({
       corpusPath,
-      corpusFormat: 'mldr',
       outputDir,
       tokenizer: whitespaceTokenizer,
       chunking: { maxTokens: 8, overlapTokens: 0 },
@@ -357,28 +353,6 @@ describe('SQLite index construction', () => {
     expect(loaded.sqlite.chunks(matches.map(match => match.ordinal)))
       .toEqual(expect.arrayContaining([expect.objectContaining({ sectionPath: 'Guide > Install' })]))
     loaded.sqlite.close()
-  })
-
-  it('skips a T2Ranking header and accepts a final row without a newline', async () => {
-    const outputDir = join(await temporaryDirectory(), 't2ranking-index')
-    const manifest = await buildKnowledgeIndex({
-      corpusText: 'pid\ttext\np-1\talpha',
-      corpusFormat: 't2ranking',
-      outputDir,
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-    })
-    expect(manifest.corpus).toMatchObject({ documentCount: 1, chunkCount: 1 })
-
-    const headerlessDir = join(await temporaryDirectory(), 't2ranking-headerless')
-    const headerless = await buildKnowledgeIndex({
-      corpusText: 'p-1\talpha',
-      corpusFormat: 't2ranking',
-      outputDir: headerlessDir,
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-    })
-    expect(headerless.corpus.documentCount).toBe(1)
   })
 
   it('rejects a non-empty target and duplicate streamed document ids', async () => {
@@ -548,23 +522,6 @@ describe('SQLite index construction', () => {
     ])
   })
 
-  it('builds directly from the BEIR SciFact corpus format', async () => {
-    const outputDir = join(await temporaryDirectory(), 'scifact-index')
-    const manifest = await buildKnowledgeIndex({
-      corpusText: '{"_id":"doc","title":"Claim","text":"evidence body"}\n',
-      corpusSource: 'scifact/corpus.jsonl',
-      corpusFormat: 'scifact',
-      outputDir,
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-    })
-    const loaded = await loadKnowledgeIndex(outputDir)
-
-    expect(manifest.corpus).toMatchObject({ documentCount: 1, chunkCount: 1 })
-    expect(loaded.sqlite.allChunks()).toMatchObject([{ documentId: 'doc', title: 'Claim' }])
-    loaded.sqlite.close()
-  })
-
   it('accepts an existing empty output directory and explicit tokenizer metadata', async () => {
     const outputDir = await temporaryDirectory()
     const manifest = await buildKnowledgeIndex({
@@ -603,295 +560,6 @@ describe('SQLite index construction', () => {
     })
     expect(blank.corpus).toMatchObject({ documentCount: 1, chunkCount: 1 })
   })
-
-  it('derives every Dense payload mode from a validated prefix without calling an encoder', async () => {
-    const root = await temporaryDirectory()
-    const sourceCorpus = [
-      '{"id":"doc-a","title":"A","source":"fixture","text":"alpha one"}',
-      '{"id":"doc-b","text":"beta two"}',
-      '{"id":"doc-c","text":"gamma three"}',
-    ].join('\n')
-    const targetCorpus = sourceCorpus.split('\n').slice(0, 2).join('\n')
-    const sourceDir = join(root, 'source')
-    await buildKnowledgeIndex({
-      corpusText: sourceCorpus,
-      outputDir: sourceDir,
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      analyzer: 'english-v1',
-      tokenizerModelId: 'fixture-tokenizer',
-      tokenizerRevision: 'fixture-revision',
-      dense: {
-        encoder: {
-          embedDocuments(texts) {
-            const vectors = new Float32Array(texts.length * 4)
-            for (let row = 0; row < texts.length; row += 1) vectors[row * 4 + row] = 1
-            return Promise.resolve(vectors)
-          },
-        },
-        batchSize: 1,
-        modelId: 'test-model',
-        revision: 'a'.repeat(40),
-        dtype: 'q8',
-        dimensions: 4,
-        denseIndex: 'exact',
-      },
-    })
-    const source = await loadKnowledgeIndex(sourceDir)
-    const sourceVectors = await loadDenseVectors(source)
-    for (const denseIndex of ['exact', 'hnsw', 'both'] as const) {
-      const targetDir = join(root, denseIndex)
-      let buildStats: KnowledgeIndexBuildStats | undefined
-      const manifest = await deriveKnowledgeIndexFromExact({
-        sourceIndexDir: sourceDir,
-        corpusText: targetCorpus,
-        outputDir: targetDir,
-        tokenizer: whitespaceTokenizer,
-        chunking: { maxTokens: 8, overlapTokens: 0 },
-        sqliteBatchSize: 1,
-        derivedCacheDir: join(root, 'derived-cache'),
-        onBuildStats(stats) {
-          buildStats = stats
-        },
-        denseIndex,
-        ...(denseIndex === 'exact' ? {
-          analyzer: 'english-v1' as const,
-          tokenizerModelId: 'fixture-tokenizer',
-          tokenizerRevision: 'fixture-revision',
-          exactScanMaxElements: 1,
-          connectivity: 8,
-          expansionAdd: 16,
-        } : {}),
-      })
-      const target = await loadKnowledgeIndex(targetDir)
-
-      expect(manifest).toMatchObject({
-        formatVersion: 4,
-        corpus: {
-          sha256: createHash('sha256').update(targetCorpus).digest('hex'),
-          documentCount: 2,
-          chunkCount: 2,
-        },
-        dense: {
-          modelId: 'test-model',
-          dimensions: 4,
-          vectorCount: 2,
-          requestedIndex: denseIndex,
-          resolvedIndex: denseIndex,
-        },
-      })
-      expect(manifest.payloads.map(payload => payload.path)).toEqual([
-        'knowledge.sqlite',
-        ...(denseIndex === 'exact' || denseIndex === 'both' ? ['dense.f32le'] : []),
-        ...(denseIndex === 'hnsw' || denseIndex === 'both' ? ['dense.usearch'] : []),
-      ])
-      if (denseIndex === 'exact' || denseIndex === 'both') {
-        const targetVectors = await loadDenseVectors(target)
-        expect(targetVectors).toEqual(sourceVectors.slice(0, targetVectors.length))
-      }
-      expect(target.sqlite.denseInputs(-1, 10)).toEqual(source.sqlite.denseInputs(-1, 2))
-      expect(buildStats).toMatchObject(denseIndex === 'exact'
-        ? { cacheHitDocumentCount: 0, recomputedDocumentCount: 2 }
-        : { cacheHitDocumentCount: 2, recomputedDocumentCount: 0 })
-      target.sqlite.close()
-    }
-    source.sqlite.close()
-  })
-
-  it('rejects a target whose Dense inputs are not an ordinal prefix of the source', async () => {
-    const root = await temporaryDirectory()
-    const sourceDir = join(root, 'source')
-    await buildKnowledgeIndex({
-      corpusText: '{"id":"doc-a","text":"alpha"}\n{"id":"doc-b","text":"beta"}',
-      outputDir: sourceDir,
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      dense: {
-        encoder: {
-          embedDocuments(texts) {
-            const vectors = new Float32Array(texts.length * 2)
-            for (let row = 0; row < texts.length; row += 1) vectors[row * 2 + row] = 1
-            return Promise.resolve(vectors)
-          },
-        },
-        batchSize: 2,
-        modelId: 'test-model',
-        revision: 'a'.repeat(40),
-        dtype: 'q8',
-        dimensions: 2,
-        denseIndex: 'exact',
-      },
-    })
-
-    await expect(deriveKnowledgeIndexFromExact({
-      sourceIndexDir: sourceDir,
-      corpusText: '{"id":"doc-a","text":"changed"}',
-      outputDir: join(root, 'target'),
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      denseIndex: 'hnsw',
-    })).rejects.toThrow('target Dense input at ordinal 0 does not match the source index prefix')
-
-    await expect(deriveKnowledgeIndexFromExact({
-      sourceIndexDir: sourceDir,
-      corpusText: [
-        '{"id":"doc-a","text":"alpha"}',
-        '{"id":"doc-b","text":"beta"}',
-        '{"id":"doc-c","text":"gamma"}',
-      ].join('\n'),
-      outputDir: join(root, 'too-long'),
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      denseIndex: 'exact',
-    })).rejects.toThrow('target Dense input at ordinal 2 does not match the source index prefix')
-
-    await expect(deriveKnowledgeIndexFromExact({
-      sourceIndexDir: sourceDir,
-      corpusText: '{"id":"doc-z","text":"alpha"}',
-      outputDir: join(root, 'different-identity'),
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      denseIndex: 'exact',
-    })).rejects.toThrow('target Dense input at ordinal 0 does not match the source index prefix')
-
-    const database = new DatabaseSync(join(sourceDir, 'knowledge.sqlite'))
-    database.exec(`
-      PRAGMA foreign_keys = ON;
-      BEGIN IMMEDIATE;
-      INSERT INTO documents(
-        document_id, title, source, source_version, valid_from, valid_from_ms,
-        valid_until, valid_until_ms, supersedes_document_id
-      ) SELECT
-        'doc-z', title, source, source_version, valid_from, valid_from_ms,
-        valid_until, valid_until_ms, supersedes_document_id
-      FROM documents WHERE document_id = 'doc-a';
-      UPDATE chunks SET document_id = 'doc-z' WHERE ordinal = 0;
-      DELETE FROM documents WHERE document_id = 'doc-a';
-      COMMIT;
-    `)
-    database.close()
-    await expect(deriveKnowledgeIndexFromExact({
-      sourceIndexDir: sourceDir,
-      corpusText: '{"id":"doc-a","text":"alpha"}',
-      outputDir: join(root, 'different-document'),
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      denseIndex: 'exact',
-    })).rejects.toThrow('target Dense input at ordinal 0 does not match the source index prefix')
-  })
-
-  it('rejects derived retrieval and chunking metadata that differ from the source', async () => {
-    const root = await temporaryDirectory()
-    const sourceDir = join(root, 'source')
-    await buildKnowledgeIndex({
-      corpusText: '{"id":"doc","text":"alpha beta"}',
-      outputDir: sourceDir,
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      analyzer: 'english-v1',
-      tokenizerModelId: 'fixture-tokenizer',
-      tokenizerRevision: 'fixture-revision',
-      dense: {
-        encoder: { embedDocuments: () => Promise.resolve(new Float32Array([1, 0])) },
-        batchSize: 1,
-        modelId: 'test-model',
-        revision: 'a'.repeat(40),
-        dtype: 'q8',
-        dimensions: 2,
-        denseIndex: 'exact',
-      },
-    })
-    const cases = [
-      [{ analyzer: 'mixed-zh-en-v1' as const }, 'derived analyzer must match'],
-      [{ chunking: { maxTokens: 4, overlapTokens: 0 } }, 'derived chunking must match'],
-      [{ chunking: { maxTokens: 8, overlapTokens: 1 } }, 'derived chunking must match'],
-      [{ chunking: { maxTokens: 8, overlapTokens: 0, strategy: 'token-window-v1' as const } }, 'derived chunking must match'],
-      [{ tokenizerModelId: 'other' }, 'derived tokenizer must match'],
-      [{ tokenizerRevision: 'other' }, 'derived tokenizer must match'],
-    ] as const
-    for (const [caseIndex, [override, message]] of cases.entries()) {
-      await expect(deriveKnowledgeIndexFromExact({
-        sourceIndexDir: sourceDir,
-        corpusText: '{"id":"doc","text":"alpha beta"}',
-        outputDir: join(root, `target-${caseIndex}`),
-        tokenizer: whitespaceTokenizer,
-        chunking: { maxTokens: 8, overlapTokens: 0 },
-        denseIndex: 'exact',
-        ...override,
-      })).rejects.toThrow(message)
-    }
-  })
-
-  it('requires an Exact source payload when deriving vectors', async () => {
-    const root = await temporaryDirectory()
-    const sourceDir = join(root, 'source')
-    await buildKnowledgeIndex({
-      corpusText: '{"id":"doc","text":"alpha"}',
-      outputDir: sourceDir,
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      dense: {
-        encoder: {
-          embedDocuments() {
-            return Promise.resolve(new Float32Array([1, 0]))
-          },
-        },
-        batchSize: 1,
-        modelId: 'test-model',
-        revision: 'a'.repeat(40),
-        dtype: 'q8',
-        dimensions: 2,
-        denseIndex: 'hnsw',
-      },
-    })
-
-    await expect(deriveKnowledgeIndexFromExact({
-      sourceIndexDir: sourceDir,
-      corpusText: '{"id":"doc","text":"alpha"}',
-      outputDir: join(root, 'target'),
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      denseIndex: 'exact',
-    })).rejects.toThrow('source index must retain dense.f32le')
-
-    const bm25Dir = join(root, 'bm25-source')
-    await buildKnowledgeIndex({
-      corpusText: '{"id":"doc","text":"alpha"}',
-      outputDir: bm25Dir,
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-    })
-    await expect(deriveKnowledgeIndexFromExact({
-      sourceIndexDir: bm25Dir,
-      corpusText: '{"id":"doc","text":"alpha"}',
-      outputDir: join(root, 'bm25-target'),
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      denseIndex: 'exact',
-    })).rejects.toThrow('source index must retain dense.f32le')
-  })
-
-  it.each([
-    [{ sqliteBatchSize: 0 }, 'sqliteBatchSize must be a positive safe integer'],
-    [{ sqliteBatchSize: 1.5 }, 'sqliteBatchSize must be a positive safe integer'],
-    [{ exactScanMaxElements: 0 }, 'Dense exactScanMaxElements must be a positive safe integer'],
-    [{ exactScanMaxElements: 1.5 }, 'Dense exactScanMaxElements must be a positive safe integer'],
-    [{ connectivity: 0 }, 'Dense connectivity must be positive'],
-    [{ connectivity: 1.5 }, 'Dense connectivity must be positive'],
-    [{ expansionAdd: 0 }, 'Dense expansionAdd must be positive'],
-    [{ expansionAdd: 1.5 }, 'Dense expansionAdd must be positive'],
-  ])('rejects invalid Dense derivation settings %j', async (override, message) => {
-    await expect(deriveKnowledgeIndexFromExact({
-      sourceIndexDir: '/missing',
-      corpusText: '',
-      outputDir: join(await temporaryDirectory(), 'target'),
-      tokenizer: whitespaceTokenizer,
-      chunking: { maxTokens: 8, overlapTokens: 0 },
-      denseIndex: 'exact',
-      ...override,
-    })).rejects.toThrow(message)
-  })
-
   it('rolls back failed SQLite writer batches and closes idempotently', async () => {
     const path = join(await temporaryDirectory(), 'knowledge.sqlite')
     const writer = new KnowledgeSqliteWriter(path, 'english-v1')

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { KnowledgeError } from '@deepseek-ai/dsh-experimental-knowledge'
+import { KnowledgeError } from '@deepseek-ai/dsh-knowledge'
 import {
   ENGLISH_ANALYZER,
   MIXED_ZH_EN_ANALYZER,
@@ -67,7 +67,7 @@ interface HnswIndexManifest {
 export interface KnowledgeIndexManifest {
   readonly formatVersion: 4
   readonly createdBy: {
-    readonly package: '@deepseek-ai/dsh-experimental-knowledge-local'
+    readonly package: '@deepseek-ai/dsh-knowledge-local'
     readonly version: string
   }
   readonly build: { readonly durationMs: number }
@@ -259,7 +259,7 @@ function parseManifest(value: unknown): KnowledgeIndexManifest {
   exactFields(corpus, ['sha256', 'documentCount', 'chunkCount', 'scriptProfile', 'documentMetadata'], 'manifest corpus')
   exactFields(chunking, ['tokenizerModelId', 'tokenizerRevision', 'maxTokens', 'overlapTokens', 'strategy'], 'manifest chunking')
   exactFields(bm25, ['analyzer', 'implementation'], 'manifest bm25')
-  if (createdBy['package'] !== '@deepseek-ai/dsh-experimental-knowledge-local') fail('manifest package is unsupported')
+  if (createdBy['package'] !== '@deepseek-ai/dsh-knowledge-local') fail('manifest package is unsupported')
   const durationMs = finiteNumber(build['durationMs'], 'manifest build.durationMs')
   if (durationMs < 0) fail('manifest build.durationMs must be non-negative')
   const documentCount = safeInteger(corpus['documentCount'], 'manifest corpus.documentCount')
@@ -325,7 +325,7 @@ function parseManifest(value: unknown): KnowledgeIndexManifest {
   return {
     formatVersion: 4,
     createdBy: {
-      package: '@deepseek-ai/dsh-experimental-knowledge-local',
+      package: '@deepseek-ai/dsh-knowledge-local',
       version: nonEmptyString(createdBy['version'], 'manifest createdBy.version'),
     },
     build: { durationMs },
