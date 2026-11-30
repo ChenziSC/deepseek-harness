@@ -1,25 +1,39 @@
-/** 为模型请求生成的确定性、可缓存图片版本。 */
+/** Deterministic cached image versions for model requests. */
 
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import sharp, { type Sharp } from 'sharp'
-import { AttachmentError, ImageVariantId } from '@deepseek-ai/dsh-attachment'
+import type { Sharp } from 'sharp'
+import { AttachmentError, longEdgeDimensions, requestImageDimensions } from '@deepseek-ai/dsh-attachment'
+import type { ImageVariantId } from '@deepseek-ai/dsh-attachment/types'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import type {
   ImageMediaType,
   ImageAttachmentRef,
-  ImageRequestPolicy,
+  ImageRequestTarget,
   RequestImageAttachment,
   StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
-import { hasLowColourCount } from './normalization.ts'
-import { encodeFirstWithinLimit, isExhaustedEncoding } from './encoding.ts'
+import {
+  IMAGE_ENCODING_QUALITIES,
+  WEBP_ENCODING_EFFORT,
+  encodeFirstWithinLimit,
+  encodingLadder,
+  isExhaustedEncoding,
+} from './encoding.ts'
 import { detectImage, encodedAlphaIsCompatible, probeImage } from './image.ts'
+import { requireSharp } from './sharp.ts'
 
-/** 纳入每个缓存和上传索引身份的转换版本。 */
-export const REQUEST_IMAGE_TRANSFORM_VERSION = 'request-image-v4'
-/** DeepSeek 请求版本通常可在这两个首选质量档内超限。 */
-export const REQUEST_IMAGE_QUALITIES = [85, 80] as const
+/** Transform version included in every cache and upload-index identity. */
+export const REQUEST_IMAGE_TRANSFORM_VERSION = 'request-image-v7'
+
+/** Resolved encoder controls for deterministic byte-limit enforcement. */
+export interface RequestImageResizePolicy {
+  /** Minimum divisor of the long edge after an oversized encoding; greater than one. */
+  minShrinkFactor: number
+  /** Fraction of the hard byte limit used to estimate the next size; greater than zero and at most one. */
+  byteHeadroom: number
+}
 
 interface EncodedRequestImage {
   data: Uint8Array
@@ -36,39 +50,6 @@ function digest(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex')
 }
 
-/**
- * 在硬性总像素预算内计算保持宽高比的整数尺寸。这里约束的是总像素，不是长边，因此
- * 超宽图不会被强制成正方形。
- * @param width - 源图宽度正数。
- * @param height - 源图高度正数。
- * @param maxPixels - 宽乘高的正数上限。
- * @returns 向预算内取整的尺寸；不放大小图。
- */
-export function requestImageDimensions(
-  width: number,
-  height: number,
-  maxPixels: number,
-): { width: number; height: number } {
-  const scale = Math.min(1, Math.sqrt(maxPixels / (width * height)))
-  if (scale === 1) return { width, height }
-  if (width >= height) {
-    let projectedWidth = Math.max(1, Math.floor(width * scale))
-    let projectedHeight = Math.max(1, Math.round(projectedWidth * height / width))
-    while (projectedWidth * projectedHeight > maxPixels && projectedWidth > 1) {
-      projectedWidth -= 1
-      projectedHeight = Math.max(1, Math.round(projectedWidth * height / width))
-    }
-    return { width: projectedWidth, height: projectedHeight }
-  }
-  let projectedHeight = Math.max(1, Math.floor(height * scale))
-  let projectedWidth = Math.max(1, Math.round(projectedHeight * width / height))
-  while (projectedWidth * projectedHeight > maxPixels && projectedHeight > 1) {
-    projectedHeight -= 1
-    projectedWidth = Math.max(1, Math.round(projectedHeight * width / height))
-  }
-  return { width: projectedWidth, height: projectedHeight }
-}
-
 function checkedInteger(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new AttachmentError(`${name} must be a positive integer.`, 'INVALID_ATTACHMENT_REF')
@@ -76,92 +57,72 @@ function checkedInteger(value: number, name: string): number {
   return value
 }
 
-function validatePolicy(policy: ImageRequestPolicy): void {
-  checkedInteger(policy.maxPixels, 'Image request maxPixels')
-  checkedInteger(policy.maxBytes, 'Image request maxBytes')
+function validateTarget(target: ImageRequestTarget): void {
+  checkedInteger(target.width, 'Image request width')
+  checkedInteger(target.height, 'Image request height')
+  checkedInteger(target.maxImageBytes, 'Image request maxImageBytes')
+  checkedInteger(target.imageTargetBytes, 'Image request imageTargetBytes')
+  if (target.imageTargetBytes > target.maxImageBytes) {
+    throw new AttachmentError('Image request imageTargetBytes must not exceed maxImageBytes.', 'INVALID_ATTACHMENT_REF')
+  }
 }
 
-function descriptor(attachment: ImageAttachmentRef, policy: ImageRequestPolicy): string {
+function descriptor(attachment: ImageAttachmentRef, target: ImageRequestTarget, policy: RequestImageResizePolicy): string {
   return JSON.stringify({
     transformVersion: REQUEST_IMAGE_TRANSFORM_VERSION,
     attachmentId: attachment.attachmentId,
-    routePixelBudget: policy.maxPixels,
-    encodedByteBudget: policy.maxBytes,
+    targetWidth: target.width,
+    targetHeight: target.height,
+    maxImageBytes: target.maxImageBytes,
+    imageTargetBytes: target.imageTargetBytes,
+    resize: { minShrinkFactor: policy.minShrinkFactor, byteHeadroom: policy.byteHeadroom },
     encoding: {
-      png: { compressionLevel: 9, palette: 'opaque-only' },
-      webpQualities: REQUEST_IMAGE_QUALITIES,
-      jpegQualities: REQUEST_IMAGE_QUALITIES,
-      order: ['low-colour:png-webp', 'alpha:webp', 'opaque:jpeg'],
+      webpQualities: IMAGE_ENCODING_QUALITIES,
+      webpEffort: WEBP_ENCODING_EFFORT,
+      jpegQualities: IMAGE_ENCODING_QUALITIES,
+      order: ['alpha:webp', 'opaque:jpeg'],
       colourspace: 'srgb',
     },
   })
 }
 
 /**
- * 为某个附件与路由所有的请求策略生成完整确定性身份。编码参数、转换版本和路由预算
- * 都参与摘要，避免缓存或 Files 索引误用旧表示。
- * @param attachment - 与 Provider 无关的持久规范化附件引用。
- * @param policy - 路由所有的像素与字节策略。
- * @returns 覆盖每项请求转换输入的品牌化摘要。
+ * Complete deterministic identity for one attachment and route-chosen request target.
+ * @param attachment - provider-independent durable normalized attachment reference.
+ * @param target - route-chosen dimensions, hard byte limit, and preferred byte target.
+ * @param policy - resolved size-reduction controls.
+ * @returns branded digest over every request transform input.
  */
 export function requestImageVariantId(
   attachment: ImageAttachmentRef,
-  policy: ImageRequestPolicy,
-): ReturnType<typeof ImageVariantId> {
-  return ImageVariantId(`sha256:${digest(descriptor(attachment, policy))}`)
+  target: ImageRequestTarget,
+  policy: RequestImageResizePolicy,
+): ImageVariantId {
+  return brandString<ImageVariantId>(`sha256:${digest(descriptor(attachment, target, policy))}`)
 }
 
-function pipeline(attachment: StoredImageAttachment, width: number, height: number): Sharp {
+/** Resize by the source long edge only, so the encoder derives the short edge as the route predicts. */
+function pipeline(attachment: StoredImageAttachment, target: Pick<ImageRequestTarget, 'width' | 'height'>): Sharp {
+  const byWidth = attachment.ref.width >= attachment.ref.height
   return sourcePipeline(attachment)
-    .resize({ width, height, fit: 'inside', withoutEnlargement: true })
+    .resize({ ...byWidth ? { width: target.width } : { height: target.height }, withoutEnlargement: true })
 }
 
 function sourcePipeline(attachment: StoredImageAttachment): Sharp {
+  const sharp = requireSharp()
   return sharp(attachment.data, { failOn: 'error', limitInputPixels: false }).toColourspace('srgb')
-}
-
-async function encoded(
-  image: Sharp,
-  mediaType: 'image/png' | 'image/jpeg' | 'image/webp',
-  quality?: number,
-  palette = true,
-): Promise<EncodedRequestImage> {
-  const output = mediaType === 'image/png'
-    ? image.png({ compressionLevel: 9, palette })
-    : mediaType === 'image/webp'
-      ? image.webp({ quality })
-      : image.jpeg({ quality })
-  const { data, info } = await output.toBuffer({ resolveWithObject: true })
-  return { data: new Uint8Array(data), mediaType, width: info.width, height: info.height }
-}
-
-function encodingAttempts(
-  attachment: StoredImageAttachment,
-  width: number,
-  height: number,
-  hasAlpha: boolean,
-  lowColour: boolean,
-): Array<() => Promise<EncodedRequestImage>> {
-  const prepared = pipeline(attachment, width, height)
-  const webp = REQUEST_IMAGE_QUALITIES.map(quality => (
-    () => encoded(prepared.clone(), 'image/webp', quality)
-  ))
-  if (lowColour) return [() => encoded(prepared.clone(), 'image/png', undefined, !hasAlpha), ...webp]
-  if (hasAlpha) return webp
-  return REQUEST_IMAGE_QUALITIES.map(quality => (
-    () => encoded(prepared.clone(), 'image/jpeg', quality)
-  ))
 }
 
 async function createRequestImage(
   attachment: StoredImageAttachment,
-  policy: ImageRequestPolicy,
+  target: ImageRequestTarget,
   hasAlpha: boolean,
+  policy: RequestImageResizePolicy,
+  signal: AbortSignal | undefined,
 ): Promise<EncodedRequestImage> {
-  let dimensions = requestImageDimensions(attachment.ref.width, attachment.ref.height, policy.maxPixels)
-  if (dimensions.width === attachment.ref.width
-    && dimensions.height === attachment.ref.height
-    && attachment.data.byteLength <= policy.maxBytes) {
+  if (target.width >= attachment.ref.width
+    && target.height >= attachment.ref.height
+    && attachment.data.byteLength <= target.imageTargetBytes) {
     return {
       data: attachment.data,
       mediaType: attachment.ref.mediaType,
@@ -169,21 +130,31 @@ async function createRequestImage(
       height: attachment.ref.height,
     }
   }
-  const lowColour = await hasLowColourCount(sourcePipeline(attachment))
-  for (;;) {
-    const encodedVersion = await encodeFirstWithinLimit(
-      encodingAttempts(attachment, dimensions.width, dimensions.height, hasAlpha, lowColour),
-      policy.maxBytes,
-    )
-    if (!isExhaustedEncoding(encodedVersion)) return encodedVersion
-    if (dimensions.width === 1 && dimensions.height === 1) break
-    const scale = Math.min(0.9, Math.sqrt(policy.maxBytes / encodedVersion.smallest.data.byteLength) * 0.95)
-    dimensions = {
-      width: Math.max(1, Math.floor(dimensions.width * scale)),
-      height: Math.max(1, Math.floor(dimensions.height * scale)),
-    }
+  const source = attachment.ref
+  let dimensions = longEdgeDimensions(source.width, source.height, source.width >= source.height ? target.width : target.height)
+  if (dimensions.width > target.width || dimensions.height > target.height) {
+    dimensions = requestImageDimensions(source.width, source.height, Infinity, target.width, target.height)
   }
-  throw new AttachmentError('Image cannot be encoded within the model-request byte budget.', 'IMAGE_TOO_LARGE')
+  for (;;) {
+    signal?.throwIfAborted()
+    const encoded = await encodeFirstWithinLimit(
+      encodingLadder(pipeline(attachment, dimensions), hasAlpha),
+      target.imageTargetBytes,
+    )
+    signal?.throwIfAborted()
+    const candidate = isExhaustedEncoding(encoded) ? encoded.smallest : encoded
+    if (candidate.data.byteLength <= target.maxImageBytes) return candidate
+    const longEdge = Math.max(candidate.width, candidate.height)
+    if (longEdge === 1) {
+      throw new AttachmentError(
+        `Image still exceeds the ${target.maxImageBytes}-byte request limit at 1x1 pixels. Increase the image byte limit.`,
+        'IMAGE_REQUEST_TOO_LARGE',
+      )
+    }
+    const divisor = Math.max(policy.minShrinkFactor, Math.sqrt(candidate.data.byteLength / (policy.byteHeadroom * target.maxImageBytes)))
+    const nextEdge = Math.max(1, Math.min(longEdge - 1, Math.floor(longEdge / divisor)))
+    dimensions = longEdgeDimensions(attachment.ref.width, attachment.ref.height, nextEdge)
+  }
 }
 
 function cachePath(root: string, hash: string): string {
@@ -192,17 +163,16 @@ function cachePath(root: string, hash: string): string {
 
 async function readCached(
   path: string,
-  attachment: StoredImageAttachment,
-  policy: ImageRequestPolicy,
+  target: ImageRequestTarget,
   expectedAlpha: boolean,
   signal?: AbortSignal,
 ): Promise<VerifiedRequestImage | undefined> {
   try {
     const data = new Uint8Array(await readFile(path, { signal }))
+    if (data.byteLength > target.maxImageBytes) return undefined
     const detected = await probeImage(data)
-    const maximum = requestImageDimensions(attachment.ref.width, attachment.ref.height, policy.maxPixels)
-    if (data.byteLength > policy.maxBytes || detected.depth !== 'uchar' || detected.space !== 'srgb'
-      || detected.width > maximum.width || detected.height > maximum.height
+    if (detected.depth !== 'uchar' || detected.space !== 'srgb'
+      || detected.width > target.width || detected.height > target.height
       || !encodedAlphaIsCompatible(expectedAlpha, detected)) return undefined
     return { data, mediaType: detected.mediaType, width: detected.width, height: detected.height, hasAlpha: detected.hasAlpha }
   } catch (error: unknown) {
@@ -240,28 +210,29 @@ async function writeCached(path: string, data: Uint8Array): Promise<void> {
 }
 
 /**
- * 在本地附件根目录下生成或复用一个请求图片。缓存不是权威数据：命中后仍会根据附件事实与
- * 路由预算重新探测；缓存损坏则重新派生。
- * @param root - 绝对的版本化附件存储根目录。
- * @param attachment - 已验证的规范化附件字节和引用。
- * @param policy - 精确的路由请求图片策略。
- * @param signal - 缓存 I/O 和图片转换的可选取消信号。
- * @returns 已验证的请求字节和确定性变体身份。
+ * Generate or reuse one request image below the local attachment cache root.
+ * @param root - absolute attachment cache root; variants use its `request-images` child.
+ * @param attachment - verified normalized attachment bytes and reference.
+ * @param target - maximum dimensions, hard byte limit, and preferred byte target; small sources are never enlarged.
+ * @param policy - resolved size-reduction controls.
+ * @param signal - optional cancellation for cache I/O and image transformation.
+ * @returns verified request bytes and deterministic variant identity.
  */
 export async function readRequestImageFile(
   root: string,
   attachment: StoredImageAttachment,
-  policy: ImageRequestPolicy,
+  target: ImageRequestTarget,
+  policy: RequestImageResizePolicy,
   signal?: AbortSignal,
 ): Promise<RequestImageAttachment> {
   signal?.throwIfAborted()
-  validatePolicy(policy)
+  validateTarget(target)
   const source = await probeImage(attachment.data)
-  const variantId = requestImageVariantId(attachment.ref, policy)
+  const variantId = requestImageVariantId(attachment.ref, target, policy)
   const hash = String(variantId).slice('sha256:'.length)
   const path = cachePath(root, hash)
-  const cached = await readCached(path, attachment, policy, source.hasAlpha, signal)
-  const created = cached ?? await createRequestImage(attachment, policy, source.hasAlpha)
+  const cached = await readCached(path, target, source.hasAlpha, signal)
+  const created = cached ?? await createRequestImage(attachment, target, source.hasAlpha, policy, signal)
   const version = cached ?? (created.data === attachment.data
     ? { ...created, hasAlpha: source.hasAlpha }
     : await verifyRequestImage(created, source.hasAlpha))

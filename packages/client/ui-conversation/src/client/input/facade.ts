@@ -1,402 +1,771 @@
 /**
- * 纯输入状态机之上的 SessionInput 外壳：它是唯一的状态机调用者和 effect 执行者。
- * 它拥有 InputState 存储（状态机状态加队列叠加层）、提示通道和提交事务接线，
- * 包括经会话 InputTriggerController 裁决、调用 claim.submit 和进入默认出口。
- * 此类只在包内可见，仅由 hub 构造并接入限定作用域的事件监听器。
+ * SessionInput shell: owns the per-session Lexical editor (text + chip
+ * truth) and the pure SubmitMachine (phase/claim/attempt), and choreographs
+ * everything between them — projections and InputState publication, the
+ * scoped-event application verbs, the submit transaction plumbing
+ * (adjudicate via the session's InputTriggerController; claim.submit; default
+ * sink), the notice channel, and the draft persistence mirror.
+ * Package-private; the hub alone constructs it and wires the scoped event
+ * listeners onto it.
  */
-import type { ClientContext, ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-runtime/client'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-runtime/client'
+import type { Context } from '@deepseek-ai/cordis'
+import type { InboxState } from '@deepseek-ai/dsh-agent/types'
+import type { SessionEventLikeEntry, SessionEventSource, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
+import {
+  createSnapshotStore, type ObservableSnapshot, type SnapshotStore,
+} from '@deepseek-ai/dsh-client-store'
+import type { LexicalEditor } from 'lexical'
+import type { QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
-  ArbitrateKey, ArbitrateOutcome, CommandClaim, ConsumeTokenRequest, PickOutcome,
-  ReferenceInsert, InputTriggerController, SubmitImageAttachment, SubmitOutcome, TokenSpan,
-} from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+  CommandClaim, ConsumeTokenRequest, DraftAttachmentId, DraftInitializationOptions, DraftInitializationResult,
+  InputActions, InputEffect, InputNotice, InputState, InputTriggerController, PickOutcome,
+  SessionInput, SubmitAttempt, SubmitAttachment, SubmitOutcome,
+} from '../contract/input.ts'
 import type {
-  DraftAttachmentId, EditRange, EditSelection, InputActions, InputEffect, InputNotice, InputState,
-  PasteComponent, QueuedMessage, SessionInput, SubmitAttempt,
-} from './contract.ts'
-import type { InputSubmitMode } from '../contract/composer-submission.ts'
-import { InputMachine, projectClipboard } from './machine.ts'
+  ArbitrateKey, ArbitrateOutcome, ComposerKeyboard, DraftInput, DraftSnapshot, ReferenceInsert, TokenSpan,
+} from '../contract/draft-editor.ts'
+import type { InputSubmitMode, MessageSubmission, MessageSubmissionState } from '../contract/composer-submission.ts'
+import type { ComposerBlock } from '../contract/composer-blocks.ts'
+import { serializeDraftPrompt } from './prompt.ts'
+import { SubmitMachine } from './machine.ts'
+import { resolveDraftInput, snapshotDraft } from '../draft.ts'
+import { DraftEditorRuntime } from './editor/runtime.ts'
+import type { EditorProjection } from './editor/projection.ts'
 
-/** 外壳需要的弹窗接口；只负责关闭，并以结构类型避免值导入。 */
+/** Popup face the shell needs (dismissal only; typed structurally to avoid a value import). */
 export interface PopupDismissFace {
   dismiss(): void
 }
 
 /**
- * 一个门面的构造依赖。slash/popup 接口使用 thunk：外壳在 sessions provide
- * 实体化期间创建，此时作用域记录尚不可查询，`slash.sessionOf`/`command.popupFor`
- * 还无法解析，因此延迟到首次交互时再解析。
+ * Construction dependencies of one input model. Trigger and popup callbacks
+ * resolve the currently available Session-scoped services on demand. InputHub
+ * owns the lexicon subscription through the Session scope's inject lifecycle.
  */
 export interface SessionInputDeps {
-  /** 传给 claim.submit 事务的会话作用域 ctx。 */
-  actx: ClientContext
-  /** 回车裁决接口解析器；缺失或返回 undefined 时，每个 '/' 行都进入默认出口。 */
+  /** Session-scope ctx handed to claim.submit transactions. */
+  actx: Context
+  /** Snapshot the Session facts before asynchronous command arbitration. */
+  submissionState?: () => MessageSubmissionState
+  /** Notify one ordinary message attempt before reference serialization. */
+  messageSubmitted?: (submission: MessageSubmission) => void
+  /** Enter adjudication face resolver; absent/undefined answer = every '/' line falls to the default sink. */
   inputTriggers?: (() => InputTriggerController | undefined) | undefined
-  /** PopupSelect 外壳接口解析器；提交锁定或 Escape 时用于关闭。 */
+  /** PopupSelect shell face resolver (dismissal on submit lock / escape). */
   popup?: (() => PopupDismissFace | undefined) | undefined
-  /** 队列读取接口，叠加到 InputState.queue；缺失时为空。 */
-  queue?: ObservableSnapshot<readonly QueuedMessage[]> | undefined
+  /** Agent Inbox projection; its next-turn list is overlaid onto InputState.queue. */
+  inbox?: ObservableSnapshot<InboxState | undefined> | undefined
+  /** Loaded Session event window whose human prompts the arrow keys recall; absent = no recall. */
+  events?: SessionEventSource | undefined
   /**
-   * 按 FIFO 顺序把所有仍待处理的排队消息引导进运行中的轮次，即空草稿加速回车
-   * 手势；缺失表示不支持。
+   * Steer every still-pending queued message into the running turn, in FIFO
+   * order (the empty-draft accelerated-Enter gesture); absent = unsupported.
    */
   steerQueue?: (() => void) | undefined
-  /** 普通消息出口；发送编排/实体化分支由 hub 拥有。 */
+  /**
+   * The plain-message sink (send choreography / materialize fork — the hub owns it).
+   * `accept` settles the message as accepted at once; the sink calls it when
+   * the Host's acceptance is known before the returned outcome, so the editor
+   * shrinks before the message's echo renders.
+   */
   defaultSink(
     text: string,
-    imageIds: readonly DraftAttachmentId[],
+    attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal: AbortSignal,
+    accept: () => void,
   ): Promise<SubmitOutcome>
-  /** 命令平面的图片接线；会话接口和文案由 hub 拥有。 */
-  commandImages: {
-    /** 把有序草稿 ID 解析为线协议载荷但不发送；任一 ID 无法解析时拒绝。 */
-    serialize(ids: readonly DraftAttachmentId[]): Promise<readonly SubmitImageAttachment[]>
-    /** 命令提交成功后释放已消费的草稿图片。 */
+  /** Read the Session facts whose removal and subagent mode gate quote and reference insertion; absent permits both. */
+  session?: (() => Pick<SessionSnapshot, 'removed' | 'subagent'>) | undefined
+  /** Read the Session's current composer block; absent means never blocked. */
+  composerBlock?: (() => ComposerBlock | undefined) | undefined
+  /** Current localized quote removal copy. */
+  quoteRemoveLabel?: () => string
+  /** Command-plane attachment plumbing (the hub owns the conversation face and the copy). */
+  commandAttachments: {
+    /** Resolve ordered draft ids to wire payloads without sending them; rejects when an id no longer resolves. */
+    serialize(ids: readonly DraftAttachmentId[]): Promise<readonly SubmitAttachment[]>
+    /** Free consumed draft attachments after a successful command submit. */
     release(ids: readonly DraftAttachmentId[]): void
-    /** 已认领命令不接受图片时使用的本地化编辑器提示。 */
+    /** Localized composer notice for a claimed command that does not accept attachments. */
     unsupportedNotice(token: string): string
   }
 }
 
-/** 根据状态机阶段得到保护级别。 */
+/** Guard tier from the machine phase. */
 function guardOf(phase: InputState['phase']): 'plain' | 'claimed' | 'frozen' {
   switch (phase) {
     case 'plain': return 'plain'
     case 'claimed': return 'claimed'
-    default: return 'frozen' // adjudicating / submitting
+    default: return 'frozen' // adjudicating / submitting / sending
   }
 }
 
-const EMPTY_QUEUE: readonly QueuedMessage[] = []
+/** Whether an attempt owns the draft: the editor and attachments are read-only until it settles. */
+function frozen(phase: InputState['phase']): boolean {
+  return phase === 'adjudicating' || phase === 'submitting' || phase === 'sending'
+}
 
-/** 未挂载流水线时的词典，不产生文本引用装饰。 */
+/** Whether two projections differ in content (selection and caret excluded). */
+function sameSummary(left: QuoteSummary | undefined, right: QuoteSummary | undefined): boolean {
+  return left === right || (left !== undefined && right !== undefined && left.label === right.label
+    && left.title === right.title && left.detail === right.detail && left.body === right.body)
+}
+
+function projectionContentChanged(prev: EditorProjection, next: EditorProjection): boolean {
+  if (prev.clipboardText !== next.clipboardText || prev.detectText !== next.detectText) return true
+  if (prev.command !== next.command) return true
+  if (prev.quotes.length !== next.quotes.length || prev.quotes.some((quote, i) => {
+    const old = next.quotes[i]
+    return old?.text !== quote.text || old.offset !== quote.offset || !sameSummary(old.summary, quote.summary)
+  })) return true
+  if (prev.occurrences.length !== next.occurrences.length) return true
+  return next.occurrences.some((occ, i) => {
+    const old = prev.occurrences[i]
+    return old === undefined || old.occurrenceId !== occ.occurrenceId || old.invalid !== occ.invalid
+  })
+}
+
+/** Message of a failure surfaced as a composer notice. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+const EMPTY_QUEUE: InboxState['next-turn'] = []
+
+/** One recallable prompt; a run of consecutive identical prompts folds into one, spanning `oldest`..`newest`. */
+interface LoadedPrompt {
+  readonly text: string
+  readonly newest: SessionSeq
+  oldest: SessionSeq
+}
+
+/**
+ * The recallable human prompts of a loaded event window, newest first:
+ * their joined text blocks, skipping prompts without text and folding
+ * consecutive repeats.
+ * @param entries - the loaded window, oldest first.
+ * @returns prompts newest first.
+ */
+function loadedPrompts(entries: readonly SessionEventLikeEntry[]): readonly LoadedPrompt[] {
+  const prompts: LoadedPrompt[] = []
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (entry?.type !== 'event' || entry.event.type !== 'user/message' || entry.event.data.source.kind !== 'user') continue
+    const text = entry.event.data.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('')
+    if (text.trim() === '') continue
+    const last = prompts.at(-1)
+    if (last?.text === text) last.oldest = entry.event.seq
+    else prompts.push({ text, newest: entry.event.seq, oldest: entry.event.seq })
+  }
+  return prompts
+}
+
+/** Unavailable catalogs contain no named text references. */
 const EMPTY_LEXICON: ReadonlyMap<'/' | '@', readonly string[]> = new Map()
 
 /**
- * 每会话输入门面：限定作用域事件应用操作、setDraft/submit，以及已发布的
- * InputState 存储。
+ * The per-session input facade: scoped-event application verbs +
+ * setDraft/submit + the published InputState store, over a shell-owned
+ * Lexical editor.
  */
 export class SessionInputShell implements SessionInput {
-  /** 已发布的状态机状态和队列叠加层，也是 InputZone 数据来源。 */
+  /** Published editor projection + submit-plane state + queue overlay (the InputZone currency source). */
   readonly state: SnapshotStore<InputState>
-  /** 最近显示的提示，清除后为 null；输入栏以横幅显示错误、以内联形式显示信息。 */
+  /** Latest surfaced notice (null after clear); the bar renders errors as banners and information inline. */
   readonly notices: SnapshotStore<InputNotice | null> = createSnapshotStore<InputNotice | null>(null)
-  /** 公共 provide 通道操作接口；每个会话拥有一个稳定身份。 */
+  /** The shell-owned editor (text + chip truth); the composer binds its contenteditable to it. */
+  get editor(): LexicalEditor {
+    return this.draftEditor.editor
+  }
+  /** The public provide-channel action face (one stable identity per session). */
   readonly actions: InputActions = {
+    insertQuote: (text, summary) => this.insertQuote(text, summary),
+    captureInsertion: () => ({ ...this.caretSpan(), draftRev: this.rev }),
+    insertText: (text, span) => {
+      if (frozen(this.snapshot.phase) || this.disposed) return false
+      if (span.draftRev !== this.rev) return false
+      return this.draftEditor.insertAsyncText(span, text)
+    },
     setDraft: (text) => { this.setDraft(text) },
-    addImages: ids => this.addImages(ids),
-    removeImage: (id) => { this.removeImage(id) },
-    pruneImages: (ids) => { this.pruneImages(ids) },
+    persistDraft: () => { this.persistCurrentDraft() },
+    addAttachments: ids => this.addAttachments(ids),
+    removeAttachment: (id) => { this.removeAttachment(id) },
+    pruneAttachments: (ids) => { this.pruneAttachments(ids) },
     submit: () => { this.submit('queue') },
   }
 
-  // 使用真实墙上时钟：生产环境中的连续输入合并窗口必须真正过期；状态机为纯测试
-  // 提供的无时钟默认值是常量。
-  private readonly core = new InputMachine({ now: () => Date.now() })
+  private readonly core = new SubmitMachine()
+  private readonly draftEditor: DraftEditorRuntime
+  private get projection(): EditorProjection {
+    return this.draftEditor.projection
+  }
+  private rev = 0
+  private readonly unregister: () => void
   private noticeSeq = 0
-  private lastMirroredDraft = ''
-  private imageIds: readonly DraftAttachmentId[] = []
-  /** 同时只允许一次纯图片发送；Host 往返期间按回车不产生效果。 */
-  private imageSendInFlight = false
+  private lastPublishedDraft: DraftSnapshot | undefined
+  private draftSnapshotCache: { revision: number; value: DraftSnapshot } | undefined
+  private attachmentIds: readonly DraftAttachmentId[] = []
   private disposed = false
-  /** 草稿持久化镜像；写入聊天存储，接收剪贴板投影而不是仅供展示的区间。 */
-  private mirrorFn: ((text: string) => void) | undefined
+  /** Conversation store writer for the current semantic document. */
+  private persistDraft: ((draft: DraftSnapshot) => void) | undefined
+  /** A restored draft's command token waiting for the trigger pipeline, with the revision its restore produced. */
+  private pendingCommand: { readonly token: string; readonly rev: number } | undefined
+  /** The in-flight claim resolution for a restored command chip. */
+  private commandRestore: AbortController | undefined
+  /** The mounted composer's file-picker opener (scoped pick-files event target). */
+  private filePicker: Parameters<ComposerKeyboard['bindFilePicker']>[0] | undefined
+  private readonly unsubscribeInbox: (() => void) | undefined
+  /**
+   * The log seq of the recalled prompt the draft shows and the draft revision
+   * that showed it. Neighbours are looked up by seq in the current window on
+   * every arrow, so prompts appended or loaded while browsing do not shift
+   * the position. Any later content change, including an undo, leaves the
+   * revisions unequal and ends browsing.
+   */
+  private recallPosition: { readonly seq: SessionSeq; readonly rev: number } | undefined
 
   constructor(private readonly deps: SessionInputDeps) {
+    this.draftEditor = new DraftEditorRuntime({
+      onUpdate: () => { this.onEditorUpdate() },
+      quoteLabels: () => ({ remove: this.deps.quoteRemoveLabel?.() ?? '' }),
+      openReference: (source, reference) =>
+        this.deps.inputTriggers?.()?.openReference(source, reference) ?? false,
+      lexicon: () => this.lexicon.getSnapshot(),
+      resolveLexicon: () => this.deps.inputTriggers?.()?.lexicon,
+    })
+    this.unregister = this.draftEditor.register()
     this.state = createSnapshotStore<InputState>(this.compose())
-    deps.queue?.subscribe(() => { this.publish() })
+    this.unsubscribeInbox = deps.inbox?.subscribe(() => { this.publish() })
   }
 
-  // ---- SessionInput 接口 ----
+  // ---- editor plumbing ----
+
+  /** Re-project, sync the claim with the leading command chip, publish, and feed trigger tracking after every editor commit. */
+  private onEditorUpdate(): void {
+    const prev = this.draftEditor.refreshProjection()
+    // Selection-only commits advance neither the revision nor the published
+    // state: menus still track the caret below, while draftRev moves only
+    // with content so a snapshot-built span (apply.ts) stays CAS-valid across
+    // caret motion and subscribers do not re-render per caret move.
+    if (projectionContentChanged(prev, this.projection)) {
+      this.rev += 1
+      this.dispatchRun(({ type: 'draft-changed', command: this.projection.command }))
+    }
+    const caret = this.projection.caret
+    if (caret !== null) {
+      this.deps.inputTriggers?.()?.track(
+        this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev,
+      )
+    }
+  }
+
+  // ---- SessionInput face ----
 
   /**
-   * 草稿的唯一写入路径，所有变更都经由状态机事件。
-   * @param text - 完整新草稿。
-   * @param editRange - 调用方已知时传入 DOM 观测到的编辑范围，用于缩小状态机
-   * 实例计算范围；缺失时扫描 diff。
+   * Replace the whole draft (persisted-draft seed and programmatic writes).
+   * Placeholder-sanitized; newlines split paragraphs; the caret lands at the
+   * end. Merged into history so a seed is not an undoable step of its own.
+   * @param text - plain text or the complete semantic document.
    */
-  setDraft(text: string, editRange?: EditRange): void {
-    this.run(this.core.dispatch({ type: 'draft-changed', draft: text, ...(editRange !== undefined ? { editRange } : {}) }))
+  setDraft(text: DraftInput): void {
+    const draft = resolveDraftInput(text)
+    this.recallPosition = undefined
+    this.cancelCommandRestore()
+    if (draft.references.length === 0 && (draft.quotes?.length ?? 0) === 0) this.draftEditor.setDraft(draft.text)
+    else this.draftEditor.restoreDraft(draft.text, draft.references, draft.quotes, { remove: this.deps.quoteRemoveLabel?.() ?? '' })
+    if (draft.command === undefined) return
+    this.pendingCommand = { token: draft.command.token, rev: this.rev }
+    this.restoreCommand()
   }
 
-  /** 准入事务未锁定时追加有序图片 ID。 */
-  addImages(ids: readonly DraftAttachmentId[]): boolean {
-    if (this.snapshot.phase === 'adjudicating' || this.snapshot.phase === 'submitting') return false
+  /**
+   * @param text - selected transcript text.
+   * @param summary - readable composer display of the quote.
+   * @returns whether the editable draft accepted the quote.
+   */
+  insertQuote(text: string, summary?: QuoteSummary): boolean {
+    if (this.disposed || this.snapshot.phase !== 'plain' || !this.sessionAcceptsInsertion() || text.trim() === '') return false
+    const inserted = this.draftEditor.insertQuote(text.replace(/\r\n?/gu, '\n'), { remove: this.deps.quoteRemoveLabel?.() ?? '' }, summary)
+    if (inserted) this.focus()
+    return inserted
+  }
+
+  /**
+   * Reconnect optional catalog notifications and resume a pending command
+   * chip restore without waiting for another edit.
+   */
+  refreshLexiconSubscription(): void {
+    if (this.disposed) return
+    this.draftEditor.refreshLexiconSubscription()
+    this.restoreCommand()
+  }
+
+  /**
+   * Rebuild the command chip a restored draft carried once the trigger
+   * pipeline can resolve its claim. The rebuild applies only at the revision
+   * the restore produced: an edit made while the claim resolves keeps the
+   * literal token, which Enter still adjudicates as the command.
+   */
+  private restoreCommand(): void {
+    const pending = this.pendingCommand
+    const inputTriggers = this.deps.inputTriggers?.()
+    if (pending === undefined || inputTriggers === undefined || this.disposed) return
+    this.pendingCommand = undefined
+    const restore = new AbortController()
+    this.commandRestore = restore
+    const spelling = pending.token.trimEnd()
+    inputTriggers.resolveClaim(spelling, restore.signal).then((claim) => {
+      if (restore.signal.aborted) return
+      this.commandRestore = undefined
+      if (claim !== undefined) this.applyClaim(claim, { start: 0, end: spelling.length, draftRev: pending.rev }, true)
+    }, (_error: unknown) => {
+      // A catalog warmup failure or an abort leaves the literal token, which Enter still adjudicates.
+      if (this.commandRestore === restore) this.commandRestore = undefined
+    })
+  }
+
+  /** Drop a pending or in-flight command chip restore. */
+  private cancelCommandRestore(): void {
+    this.pendingCommand = undefined
+    this.commandRestore?.abort()
+    this.commandRestore = undefined
+  }
+
+  /** Current semantic document, stable until its content revision changes. */
+  get draftSnapshot(): DraftSnapshot {
+    if (this.draftSnapshotCache?.revision === this.rev) return this.draftSnapshotCache.value
+    const value = snapshotDraft(
+      this.projection.clipboardText, this.projection.occurrences, this.projection.command?.token, this.projection.quotes,
+    )
+    this.draftSnapshotCache = { revision: this.rev, value }
+    return value
+  }
+
+  /** Persist the latest document without changing the editor or binding a writer. */
+  persistCurrentDraft(): void {
+    this.persistDraft?.(this.draftSnapshot)
+  }
+
+  /**
+   * Apply one new-task request to this already-initialized input model.
+   * @param options - content to adopt and the handling of an existing draft.
+   * @returns applied when the requested text is adopted, even if unchanged;
+   * preserved when the current draft is kept; blocked after disposal or during a pending submission.
+   */
+  requestDraftInitialization(options: DraftInitializationOptions): DraftInitializationResult {
+    if (this.draftInitializationBlocked()) return 'blocked'
+    const whenDraftExists = options.whenDraftExists ?? (options.clearPreviousDraft === true ? 'replace' : 'keep')
+    if (whenDraftExists === 'replace') {
+      this.setDraft(options.prompt ?? '')
+      return 'applied'
+    }
+    if (options.prompt === undefined) return 'preserved'
+    if (this.snapshot.draft === '' && this.attachmentIds.length === 0) {
+      this.setDraft(options.prompt)
+      return 'applied'
+    }
+    if (whenDraftExists === 'keep') return 'preserved'
+    this.draftEditor.appendDraft(options.prompt)
+    return 'applied'
+  }
+
+  private draftInitializationBlocked(): boolean {
+    return this.disposed || frozen(this.core.state.phase)
+  }
+
+  /** Whether the Session lets features outside the composer insert quotes or references. */
+  private sessionAcceptsInsertion(): boolean {
+    const session = this.deps.session?.()
+    if (session !== undefined && (session.removed
+      || (session.subagent !== null && session.subagent.address.mode !== 'continuable'))) return false
+    return this.deps.composerBlock?.() === undefined
+  }
+
+  /** Append ordered attachment ids unless an admission transaction is locked. */
+  addAttachments(ids: readonly DraftAttachmentId[]): boolean {
+    if (frozen(this.snapshot.phase)) return false
     if (ids.length === 0) return true
-    this.imageIds = [...this.imageIds, ...ids]
+    this.attachmentIds = [...this.attachmentIds, ...ids]
     this.publish()
     return true
   }
 
   /**
-   * 从草稿移除一个图片 ID。与 {@link addImages} 一样，准入繁忙阶段会拒绝；
-   * 否则，命令提交序列化期间到达的移除会让图片从附件栏消失，却仍随在途发送提交。
+   * Add validated file references and attachment ids while admission is editable.
+   * Drop and paste use this wiring-layer method; other packages use {@link addReferences}.
+   * @param references - reference chips in source order.
+   * @param ids - newly allocated attachment ids.
+   * @returns false after disposal, when admission is locked, or when the editor refuses insertion.
    */
-  removeImage(id: DraftAttachmentId): void {
-    if (this.snapshot.phase === 'adjudicating' || this.snapshot.phase === 'submitting') return
-    const next = this.imageIds.filter(candidate => candidate !== id)
-    if (next.length === this.imageIds.length) return
-    this.imageIds = next
+  addFiles(references: readonly ReferenceInsert[], ids: readonly DraftAttachmentId[]): boolean {
+    if (this.disposed || frozen(this.snapshot.phase)) return false
+    if (!this.draftEditor.insertFileReferences(references)) return false
+    this.attachmentIds = [...this.attachmentIds, ...ids]
     this.publish()
+    return true
   }
 
   /**
-   * 只保留仍能在浏览器附件注册表中解析的图片 ID。
-   * @param available - 注册表中的实时 ID。
+   * @param references - validated reference chips in source order.
+   * @returns whether the draft accepted the references.
    */
-  pruneImages(available: readonly DraftAttachmentId[]): void {
+  addReferences(references: readonly ReferenceInsert[]): boolean {
+    if (!this.canInsertReferences()) return false
+    return this.addFiles(references, [])
+  }
+
+  /** @inheritdoc */
+  canInsertReferences(): boolean {
+    return !this.disposed && !frozen(this.snapshot.phase) && this.sessionAcceptsInsertion()
+  }
+
+  /**
+   * Remove one attachment id from this draft. Busy admission phases refuse, like
+   * {@link addAttachments}: a removal landing while a send serializes would
+   * otherwise vanish from the rail yet still ride the in-flight send.
+   */
+  removeAttachment(id: DraftAttachmentId): boolean {
+    if (frozen(this.snapshot.phase)) return false
+    const next = this.attachmentIds.filter(candidate => candidate !== id)
+    if (next.length === this.attachmentIds.length) return false
+    this.attachmentIds = next
+    this.publish()
+    return true
+  }
+
+  /**
+   * Keep only ids that still resolve in the browser attachment registry.
+   * @param available - live registry ids.
+   */
+  pruneAttachments(available: readonly DraftAttachmentId[]): void {
     const keep = new Set(available)
-    const next = this.imageIds.filter(id => keep.has(id))
-    if (next.length === this.imageIds.length) return
-    this.imageIds = next
+    const next = this.attachmentIds.filter(id => keep.has(id))
+    if (next.length === this.attachmentIds.length) return
+    this.attachmentIds = next
     this.publish()
   }
 
   /**
-   * 把清空草稿作为发送成功提交：不记录撤销单元并切断撤销历史，使 Ctrl/Cmd-Z
-   * 无法复活已发送内容；命令路径在 submit-settled 成功时遵循同一规则。
-   * @param imageIds - 要从草稿移除的已准入图片 ID。
+   * Insert pasted plain text over the current editor selection
+   * (placeholder-sanitized). The paste event's own default is suppressed by
+   * the caller; PASTE_TAG makes the paste its own history boundary, so one
+   * undo never removes both the paste and typing inside the merge window.
+   * @param text - pasted plain text.
    */
-  commitSend(imageIds: readonly DraftAttachmentId[]): void {
-    const submitted = new Set(imageIds)
-    this.imageIds = this.imageIds.filter(id => !submitted.has(id))
-    this.run(this.core.dispatch({ type: 'send-committed' }))
-  }
-
-  /** 撤销最近事务；平台快捷键由 InputBar 拦截。 */
-  undo(): void {
-    this.run(this.core.dispatch({ type: 'undo' }))
-  }
-
-  /** 重做最近被撤销的事务。 */
-  redo(): void {
-    this.run(this.core.dispatch({ type: 'redo' }))
+  paste(text: string): void {
+    this.draftEditor.paste(text)
   }
 
   /**
-   * 在一个事务中用粘贴文本覆盖选区，并在其中组件化热快照同步匹配项。
-   * @param text - 粘贴的纯文本。
-   * @param selection - 草稿坐标中被替换的选区。
-   * @param components - 同步匹配的引用组件；互不相交且位于 `text` 内。
-   * @param generation - 用于防止迟到异步升级的投影代次。
+   * Enter adjudication + submit transaction + default sink with the draft, its
+   * reference chips, and its attachments as the user sent them. Effects fan
+   * out from the machine; this method only feeds the event. Lock entry
+   * (adjudicating/submitting/sending) force-closes the transient layers: the
+   * popup dismisses and the menu tracks frozen.
+   * @param allowEmpty - explicitly admit empty continuation input through the default sink.
    */
-  pasteBegin(text: string, selection: EditSelection, components?: readonly PasteComponent[], generation?: number): void {
-    this.run(this.core.dispatch({
-      type: 'paste-begin', text, selection,
-      ...(components !== undefined ? { components } : {}),
-      ...(generation !== undefined ? { generation } : {}),
-    }))
-  }
-
-  /** 结束实时粘贴匹配尝试，用于状态机看不到的光标/选区操作和 Slash 更新。 */
-  invalidatePaste(): void {
-    this.run(this.core.dispatch({ type: 'invalidate-paste' }))
-  }
-
-  /**
-   * 回车裁决、提交事务和默认出口。effect 从状态机扇出，此方法只负责送入事件。
-   * 进入锁定阶段（adjudicating/submitting）会强制关闭临时层：关闭弹窗，并让菜单
-   * 以 frozen 状态继续跟踪。
-   */
-  submit(mode: InputSubmitMode = 'queue'): void {
-    if (this.snapshot.draft.trim() === '' && this.imageIds.length > 0) {
-      if (this.snapshot.phase === 'plain' && !this.imageSendInFlight) {
-        const imageIds = [...this.imageIds]
-        this.imageSendInFlight = true
-        void this.deps.defaultSink('', imageIds, mode, new AbortController().signal).then((outcome) => {
-          this.imageSendInFlight = false
-          if (this.disposed) return
-          if (outcome.kind === 'success') this.commitSend(imageIds)
-          else if (outcome.text !== undefined) this.notify('error', outcome.text)
-        }, (error: unknown) => {
-          this.imageSendInFlight = false
-          if (!this.disposed) this.notify('error', error instanceof Error ? error.message : String(error))
-        })
-      }
-      return
+  submit(mode: InputSubmitMode = 'queue', source?: 'click' | 'enter', allowEmpty = false): void {
+    if (this.disposed) return
+    const timestamp = Date.now()
+    let state: MessageSubmissionState | undefined
+    if (this.snapshot.phase === 'plain' && (this.snapshot.draft.trim() !== '' || this.attachmentIds.length > 0)) {
+      try { state = this.deps.submissionState?.() } catch (_error) { /* Optional Session observations cannot interrupt submission. */ }
     }
-    // claimed 前置门：未声明接受图片的认领在仍有图片附件时绝不提交；只显示一次
-    // 提示并保留全部内容。回车裁决时，命令来源自身对未认领文本行应用同一策略。
+    const submission: MessageSubmission = Object.freeze({
+      timestamp, mode, ...source === undefined ? {} : { source }, ...state === undefined ? {} : { state },
+    })
+    // Claimed pre-gate: a claim that does not declare attachment acceptance never
+    // submits while attachments are present — one notice, everything retained.
+    // Enter-time adjudication applies the same policy for unclaimed lines
+    // inside the command source itself.
     const before = this.snapshot
-    if (before.phase === 'claimed' && this.imageIds.length > 0 && before.claim?.images !== true) {
-      this.notify('error', this.deps.commandImages.unsupportedNotice(before.claim?.token ?? before.draft))
+    if (before.phase === 'claimed' && this.attachmentIds.length > 0 && before.claim?.attachments !== true) {
+      this.notify('error', this.deps.commandAttachments.unsupportedNotice(before.claim?.token ?? before.draft))
       return
     }
-    this.run(this.core.dispatch({ type: 'enter', mode }))
-    const phase = this.snapshot.phase
-    if (phase === 'adjudicating' || phase === 'submitting') {
+    this.dispatchRun({
+      type: 'enter',
+      ...allowEmpty ? { allowEmpty: true } : {},
+      mode,
+      draft: this.projection.clipboardText,
+      occurrences: [...this.projection.occurrences],
+      quotes: [...this.projection.quotes],
+      attachmentIds: [...this.attachmentIds],
+      submission,
+    })
+    if (frozen(this.snapshot.phase)) {
       this.deps.popup?.()?.dismiss()
-      this.deps.inputTriggers?.()?.track(this.snapshot.draft, 0, { tier: 'frozen' }, this.snapshot.draftRev)
+      this.deps.inputTriggers?.()?.track(this.projection.detectText, 0, { tier: 'frozen' }, this.rev)
     }
   }
 
   /**
-   * 把草稿/光标变化送入触发检测，保护条件由状态机阶段推导。
-   * @param draft - 实时草稿文本。
-   * @param caret - 光标在草稿坐标中的位置。
-   */
-  track(draft: string, caret: number): void {
-    this.deps.inputTriggers?.()?.track(draft, caret, { tier: guardOf(this.snapshot.phase) }, this.snapshot.draftRev)
-  }
-
-  /**
-   * 菜单打开时的键盘裁决。
-   * @param key - 被拦截的按键。
-   * @param composing - IME 组合输入保护状态。
-   * @returns 菜单裁决；未挂载流水线时为 'pass'。
+   * Keyboard arbitration while the menu is open.
+   * @param key - the intercepted key.
+   * @param composing - IME composition guard state.
+   * @returns the menu's verdict; 'pass' when no pipeline is mounted.
    */
   arbitrate(key: ArbitrateKey, composing: boolean): ArbitrateOutcome {
     return this.deps.inputTriggers?.()?.arbitrate(key, composing) ?? 'pass'
   }
 
   /**
-   * 把所有仍待处理的排队消息引导进运行中的轮次，即空草稿加速回车手势。执行由
-   * hub 的队列编排负责；缺少依赖时，手势退回状态机的空草稿无操作。
+   * Steer every still-pending queued message into the running turn (the
+   * empty-draft accelerated-Enter gesture). Execution belongs to the hub's
+   * queue choreography; absent dep = the gesture falls back to the machine's
+   * empty-draft no-op.
    */
   steerQueue(): void {
     this.deps.steerQueue?.()
   }
 
   /**
-   * 基于控制器热状态执行空格裁决。
-   * @returns true 表示已应用认领/插入，调用方应阻止默认行为。
+   * Space adjudication over the controller's hot state.
+   * @returns true = a claim/insert was applied — the caller preventDefaults.
    */
   space(): boolean {
     const inputTriggers = this.deps.inputTriggers?.()
     if (inputTriggers === undefined) return false
-    const consumed = inputTriggers.onSpace()
-    // 状态机驱动的草稿替换不会经过 onChange，因此重新跟踪；光标落在词元后，
-    // 检测会看到空白并关闭菜单。
-    if (consumed) {
-      const next = this.snapshot
-      inputTriggers.track(next.draft, next.draft.length, { tier: guardOf(next.phase) }, next.draftRev)
-    }
-    return consumed
+    return inputTriggers.onSpace()
+    // No re-track here: applying the claim/insert mutates the editor, and the
+    // update listener re-tracks at the settled caret on its own.
   }
 
-  /** 关闭 popupSelect 外壳，用于框外发生的任意交互。 */
+  /**
+   * Step through the human prompts in the loaded Session history as plain
+   * text. Browsing starts from an empty draft and continues only while the
+   * draft is the unedited prompt it last showed. Inside an editor update (a
+   * key command), the replacement runs in a microtask after that update.
+   * @param direction - history direction.
+   * @returns whether an adjacent prompt exists and the replacement is scheduled.
+   */
+  recallHistory(direction: 'older' | 'newer'): boolean {
+    const phase = this.core.state.phase
+    if (this.disposed || (phase !== 'plain' && phase !== 'claimed')) return false
+    const prompts = loadedPrompts(this.deps.events?.getSnapshot().entries ?? [])
+    // -1 is the empty draft before the newest prompt.
+    let index = -1
+    const position = this.recallPosition?.rev === this.rev ? this.recallPosition : undefined
+    if (position !== undefined) index = prompts.findIndex(prompt => prompt.oldest <= position.seq && position.seq <= prompt.newest)
+    else if (this.projection.clipboardText !== '') return false
+    if (position !== undefined && index < 0) return false
+    index += direction === 'older' ? 1 : -1
+    if (index < -1 || index >= prompts.length) return false
+    const target = index < 0 ? undefined : prompts[index]
+    this.draftEditor.afterUpdate(() => {
+      // An undoable edit: undo returns to the draft shown before the step.
+      this.cancelCommandRestore()
+      this.draftEditor.setDraft(target?.text ?? '', true)
+      this.recallPosition = target === undefined ? undefined : { seq: target.newest, rev: this.rev }
+    })
+    return true
+  }
+
+  /** Dismiss the popupSelect shell (any interaction outside the box). */
   dismissPopup(): void {
     this.deps.popup?.()?.dismiss()
   }
 
   /**
-   * 装饰扫描使用的热纯文本引用词典来源（决策见
-   * .agents/notes/implemented/architecture/2026-07-25-web-input-machine-and-slash-pipeline.md）。
-   * 它委托给控制器的聚合存储；每个外壳中的身份稳定。没有流水线时，快照为空 Map，
-   * 订阅者永远不会触发。
+   * The live selection as a detect-coordinate span (menu-launcher synthetic
+   * hits replace it on pick); an absent selection answers a collapsed span at
+   * the document end.
+   * @returns the ordered [start, end) span in detect coordinates.
+   */
+  caretSpan(): { start: number; end: number } {
+    return this.draftEditor.caretSpan()
+  }
+
+  /**
+   * Hot plain-text reference lexicon source for the decoration scan:
+   * delegates to the controller's aggregated store. Stable
+   * identity per shell; without a pipeline the snapshot is the empty Map and
+   * subscribers never fire.
    */
   readonly lexicon: ObservableSnapshot<ReadonlyMap<'/' | '@', readonly string[]>> = {
     getSnapshot: () => this.deps.inputTriggers?.()?.lexicon.getSnapshot() ?? EMPTY_LEXICON,
     subscribe: fn => this.deps.inputTriggers?.()?.lexicon.subscribe(fn) ?? (() => {}),
   }
 
+  // ---- scoped-event application verbs ----
+
   /**
-   * 应用一次命令认领，即限定作用域 begin-command 事件监听器主体。
-   * @param claim - 选择路径产生的命令认领。
-   * @param span - 选择时的区间快照。
-   * @returns 状态机是否接受，即阶段和区间 CAS 通过且草稿确实变化。
+   * Apply one command claim (scoped begin-command event listener body): the
+   * editor replaces [0, span.end) with the command chip and its separator,
+   * then the machine enters claimed.
+   * @param claim - the command claim from the pick path.
+   * @param span - pick-time span snapshot (detect coordinates).
+   * @returns whether the edit applied (phase, span CAS, and leading guard passed).
    */
   beginCommand(claim: CommandClaim, span: TokenSpan): boolean {
-    const before = this.core.state.draftRev
-    this.run(this.core.dispatch({ type: 'begin-command', claim, span }))
-    return this.core.state.phase === 'claimed' && this.core.state.draftRev !== before
+    return this.applyClaim(claim, span, false)
   }
 
   /**
-   * 应用一次引用插入，即限定作用域 insert-reference 事件监听器主体。
-   * @param ref - 选择路径产生的引用插入。
-   * @param span - 选择时的区间快照。
-   * @returns 状态机是否接受。
+   * Replace [0, span.end) with the command chip and enter claimed.
+   * @param mergeHistory - merge the edit into the previous history entry.
+   * @returns whether the edit applied.
+   */
+  private applyClaim(claim: CommandClaim, span: TokenSpan, mergeHistory: boolean): boolean {
+    const phase = this.core.state.phase
+    if (phase !== 'plain' && phase !== 'claimed') return false
+    if (span.draftRev !== this.rev) return false
+    // Leading-trigger contract: only whitespace may precede the span; the
+    // whitespace prefix is dropped so the chip takes the leading seat.
+    if (this.projection.detectText.slice(0, span.start).trim() !== '') return false
+    const tail = this.projection.detectText.slice(span.end, span.end + 1)
+    const applied = this.draftEditor.insertCommand({ start: 0, end: span.end }, claim, tail, mergeHistory)
+    if (!applied) return false
+    this.dispatchRun(({ type: 'claim', claim }))
+    return true
+  }
+
+  /**
+   * Apply one reference insertion (scoped insert-reference event listener
+   * body): the editor replaces the span with one chip node, followed by a
+   * separating space unless one is already next.
+   * @param ref - the reference insertion from the pick path.
+   * @param span - pick-time span snapshot (detect coordinates).
+   * @returns whether the edit applied.
    */
   insertReference(ref: ReferenceInsert, span: TokenSpan): boolean {
-    const before = this.core.state.draftRev
-    this.run(this.core.dispatch({ type: 'insert-ref', reference: ref, span }))
-    return this.core.state.draftRev !== before
+    const phase = this.core.state.phase
+    if (phase !== 'plain' && phase !== 'claimed') return false
+    if (span.draftRev !== this.rev) return false
+    const tail = this.projection.detectText.slice(span.end, span.end + 1)
+    return this.draftEditor.insertReference(span, ref, tail)
   }
 
   /**
-   * 业务成功后消费一个命令词元，即限定作用域 consume-token 事件监听器主体。
-   * 区间保护先做修订号 CAS 再拼接；裸词元保护先比较去空白草稿再清除。
-   * @param guard - 精确区间或裸词元保护条件。
-   * @returns 是否已消费词元。
+   * Consume one command token after business success (scoped consume-token
+   * event listener body). Span guard: revision CAS then splice; bare-token
+   * guard: trimmed-draft equality then clear.
+   * @param guard - exact span or bare-token guard.
+   * @returns whether the token was consumed.
    */
   consumeToken(guard: ConsumeTokenRequest['guard']): boolean {
-    const snapshot = this.core.state
     if (guard.kind === 'span') {
-      if (guard.span.draftRev !== snapshot.draftRev) return false
-      const draft = snapshot.draft
-      this.setDraft(draft.slice(0, guard.span.start) + draft.slice(guard.span.end))
-      return true
+      if (guard.span.draftRev !== this.rev || guard.span.start === guard.span.end) return false
+      return this.draftEditor.replaceText(guard.span, '')
     }
-    if (snapshot.draft.trim() !== guard.token) return false
+    if (guard.token === '' || this.projection.clipboardText.trim() !== guard.token) return false
     this.setDraft('')
     return true
   }
 
   /**
-   * 在选择时区间插入纯引用文本，即限定作用域 insert-text 事件监听器主体，对应
-   * web-input-machine 说明中的纯文本引用决策。与 consume-token 区间分支一样，
-   * 先 CAS 再拼接；状态机看到的是普通 draft-changed 事务（一次撤销），不签发实例，
-   * 胶囊外观只是扫描派生的装饰，绝不是状态。
-   * @param text - 要拼入的纯引用文本，如 `/name `。
-   * @param span - 选择时区间快照，用于 draftRev CAS。
-   * @param keepCompleting - 拼接后在光标处重新跟踪，让仍开放的词元（如目录选择
-   * 末尾斜杠）重新打开菜单。
-   * @returns 是否已应用文本。
+   * Insert plain reference text over the pick-time span (scoped insert-text
+   * event listener body; the plain-text reference path). The editor gains
+   * ordinary characters — no chip node; the chip look is a scan-derived
+   * decoration, never state.
+   * @param text - the plain reference text to splice in (e.g. `/name `).
+   * @param span - pick-time span snapshot (detect coordinates).
+   * @param keepCompleting - contract passenger; completion re-opening is
+   * automatic here (the update listener re-tracks at the settled caret, so an
+   * open token — a directory pick's trailing slash — reopens the menu without
+   * an explicit re-track).
+   * @returns whether the text was applied.
    */
   insertText(text: string, span: TokenSpan, keepCompleting = false): boolean {
-    const snapshot = this.core.state
-    if (span.draftRev !== snapshot.draftRev) return false
-    const draft = snapshot.draft
-    this.setDraft(draft.slice(0, span.start) + text + draft.slice(span.end))
-    if (keepCompleting) {
-      // 状态机驱动的草稿替换不会经过 onChange，因此在仍开放词元内的光标处重新
-      // 跟踪，参见 space()。
-      const next = this.snapshot
-      this.deps.inputTriggers?.()?.track(next.draft, span.start + text.length, { tier: guardOf(next.phase) }, next.draftRev)
-    }
-    return true
+    void keepCompleting
+    if (span.draftRev !== this.rev) return false
+    return this.draftEditor.replaceText(span, text)
   }
 
   /**
-   * 显示来自状态机外部的提示，例如脱离原调用栈的命令结果。
-   * @param level - 严重程度。
-   * @param text - 提示正文。
+   * Surface a notice from outside the machine (detached command results).
+   * @param level - severity tier.
+   * @param text - notice body.
    */
   notify(level: 'info' | 'error', text: string): void {
     this.noticeSeq += 1
     this.notices.set({ level, text, seq: this.noticeSeq })
   }
 
-  // ---- 接线层附加能力，不属于冻结的 SessionInput 接口 ----
-
-  /** 销毁：取消所有在途尝试，并停止接受异步结算。 */
-  dispose(): void {
-    this.disposed = true
-    this.run(this.core.dispatch({ type: 'release' }))
+  /**
+   * Return the keyboard to the composer with the caret it last held. Lexical's
+   * own focus restores its stored selection; a bare DOM focus on the
+   * contenteditable would land the caret at the start instead.
+   */
+  focus(): void {
+    this.editor.getRootElement()?.focus({ preventScroll: true })
+    this.editor.focus()
   }
 
-  /** 读取实时状态机状态；保护条件从这里推导。 */
+  // ---- wiring-layer extras (not on the frozen SessionInput face) ----
+
+  /**
+   * Teardown the shell, abort the in-flight attempt, and return every
+   * browser-owned attachment the draft still holds, including those of a
+   * message the Host has not accepted yet.
+   * @returns attachment ids the scope disposer must release.
+   */
+  dispose(): readonly DraftAttachmentId[] {
+    if (this.disposed) return []
+    const retained = [...this.attachmentIds]
+    this.disposed = true
+    this.cancelCommandRestore()
+    this.dispatchRun(({ type: 'release' }))
+    this.unsubscribeInbox?.()
+    this.unregister()
+    return retained
+  }
+
+  /** Read the live input state (guard derivation reads here). */
   get snapshot(): InputState {
     return this.state.getSnapshot()
   }
 
   /**
-   * 绑定草稿持久化镜像，即聊天存储写入。绑定时接纳：存储草稿可能保存上次挂载的
-   * 持久化值；调用方在绑定前通过 setDraft 初始化，此后每个被状态机接纳的草稿
-   * 都会向外镜像。
-   * @param write - 存储草稿写入函数。
-   * @returns 解绑清理函数。
+   * Bind the Conversation store writer without importing or saving content.
+   * @param write - semantic draft writer; persistCurrentDraft flushes the initial value.
+   * @returns the unbind disposer.
    */
-  bindMirror(write: (text: string) => void): () => void {
-    this.mirrorFn = write
+  bindDraftPersistence(write: (draft: DraftSnapshot) => void): () => void {
+    this.persistDraft = write
     return () => {
-      if (this.mirrorFn === write) this.mirrorFn = undefined
+      if (this.persistDraft === write) this.persistDraft = undefined
     }
   }
 
-  // ---- effect 执行器 ----
+  /**
+   * Bind the mounted composer's file action and live intake availability.
+   * @param picker - availability query and native file-dialog opener.
+   * @returns the unbind disposer.
+   */
+  bindFilePicker(picker: Parameters<ComposerKeyboard['bindFilePicker']>[0]): () => void {
+    this.filePicker = picker
+    return () => {
+      if (this.filePicker === picker) this.filePicker = undefined
+    }
+  }
+
+  /**
+   * Read the mounted composer's live file-intake availability.
+   * @returns false when no accepting composer is mounted.
+   */
+  canPickFiles(): boolean {
+    return this.filePicker?.available() === true
+  }
+
+  /**
+   * Open the native file dialog when the mounted composer accepts files.
+   * @returns whether the opener was called.
+   */
+  pickFiles(): boolean {
+    if (this.filePicker === undefined || !this.filePicker.available()) return false
+    this.filePicker.open()
+    return true
+  }
+
+  // ---- effect executor ----
+
+  /** Dispatch one machine event and execute its effects. */
+  private dispatchRun(ev: Parameters<SubmitMachine['dispatch']>[0]): void {
+    this.run(this.core.dispatch(ev))
+  }
 
   private run(effects: readonly InputEffect[]): void {
     for (const fx of effects) this.execute(fx)
@@ -422,162 +791,190 @@ export class SessionInputShell implements SessionInput {
         this.sinkSerialized(fx.attempt, fx.draft, fx.mode)
         return
       }
-      default:
-        return // 状态机内部 effect；镜像随 publish 更新
+      case 'commit-draft': {
+        this.commitDraft(fx.retainSuffixOf)
+        return
+      }
     }
   }
 
   /**
-   * 进入出口前进行提示词序列化：通过会话控制器的编解码器路由，把每个行内引用
-   * 区间展开为拥有者定义的模型表示。拥有者缺失、序列化失败或已销毁都会阻止发送，
-   * 同时保留提示、草稿和胶囊，绝不静默降级成剪贴板文本。没有胶囊的草稿跳过
-   * 这段异步路径。
+   * Execute the commit-draft effect: clear the committed content (retaining
+   * a pure typed-during-flight suffix when the snapshot allows) and cut the
+   * undo history so sent content cannot resurrect.
    */
-  private sinkSerialized(attempt: SubmitAttempt, draft: string, mode: InputSubmitMode): void {
-    const imageIds = [...this.imageIds]
-    const occurrences = this.core.state.occurrences
-    if (occurrences.length === 0) {
-      this.settleSubmit(attempt, this.deps.defaultSink(draft.trim(), imageIds, mode, attempt.signal), imageIds)
-      return
-    }
-    const inputTriggers = this.deps.inputTriggers?.()
-    const controller = new AbortController()
-    void Promise.all(occurrences.map(async (o) => {
-      if (inputTriggers === undefined) throw new Error(`no serializer for reference source "${o.source}"`)
-      return {
-        offset: o.offset,
-        length: o.length,
-        text: await inputTriggers.serializeReference(o.source, o.ref, controller.signal),
+  private commitDraft(retainSuffixOf: string | null): void {
+    this.draftEditor.clearCommittedDraft((clip) => {
+      if (retainSuffixOf !== null && clip !== retainSuffixOf && clip.startsWith(retainSuffixOf)) {
+        return retainSuffixOf.length
       }
-    })).then(
-      (parts) => {
-        if (this.disposed) return
-        // 在展示区间上拼入模型表示；偏移量来自草稿时刻，实例表已排序，因此 parts
-        // 也按偏移量到达。
-        let out = ''
-        let cursor = 0
-        for (const part of parts) {
-          out += draft.slice(cursor, part.offset) + part.text
-          cursor = part.offset + part.length
-        }
-        out += draft.slice(cursor)
-        this.settleSubmit(attempt, this.deps.defaultSink(out.trim(), imageIds, mode, attempt.signal), imageIds)
-      },
-      (error: unknown) => {
-        controller.abort()
-        if (this.dead(attempt)) return
-        const message = error instanceof Error ? error.message : String(error)
-        this.run(this.core.dispatch({ type: 'submit-settled', attempt, ok: false, message }))
-      },
-    )
+      return null
+    })
+    this.draftEditor.clearHistory()
   }
 
-  /** 结算一次准入尝试；成功发送只消费该尝试捕获的图片。 */
-  private settleSubmit(
+  /**
+   * Prompt serialization before the sink: expand each chip occurrence of the
+   * sent draft to its owner's model form via the session controller's codec
+   * routing and format each quote as Markdown, then send it with the
+   * attachments captured at Enter. Owner missing or serialization failure
+   * settles the send as failed, which keeps the draft. Chip-free drafts skip
+   * the async detour.
+   */
+  private sinkSerialized(
+    attempt: SubmitAttempt,
+    draft: string,
+    mode: InputSubmitMode,
+  ): void {
+    this.notifySubmission(attempt.submission)
+    const { occurrences, quotes, attachmentIds } = attempt
+    const inputTriggers = this.deps.inputTriggers?.()
+    const prompt = serializeDraftPrompt(snapshotDraft(draft, occurrences, undefined, quotes), async (source, ref) => {
+      if (inputTriggers === undefined) throw new Error(`no serializer for reference source "${source}"`)
+      return inputTriggers.serializeReference(source, ref, attempt.signal)
+    })
+    const send = (text: string): void => {
+      if (this.dead(attempt)) return
+      if (text === '' && draft !== '' && attachmentIds.length === 0) {
+        this.settleSink(attempt, Promise.resolve({ kind: 'success' }))
+        return
+      }
+      this.settleSink(attempt, this.deps.defaultSink(text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) }))
+    }
+    if (!(prompt instanceof Promise)) { send(prompt); return }
+    void prompt.then(send, (error: unknown) => { this.failSink(attempt, error) })
+  }
+
+  private notifySubmission(submission: MessageSubmission | undefined): void {
+    if (submission === undefined) return
+    try { this.deps.messageSubmitted?.(submission) } catch (_error) { /* Notification consumers cannot interrupt submission. */ }
+  }
+
+  /**
+   * Settle the message being sent. Once the Host accepts it, its attachments
+   * leave the draft before the editor clears; ConversationController releases
+   * them when the message's echo retires. Any other outcome keeps the draft
+   * and its attachments for correction.
+   */
+  private settleSink(
     attempt: SubmitAttempt,
     pending: Promise<SubmitOutcome>,
-    imageIds: readonly DraftAttachmentId[] = [],
   ): void {
     pending.then(
-      (outcome) => {
-        if (this.dead(attempt)) return
-        if (outcome.kind === 'success' && imageIds.length > 0) {
-          const submitted = new Set(imageIds)
-          this.imageIds = this.imageIds.filter(id => !submitted.has(id))
-        }
-        this.run(this.core.dispatch({
-          type: 'submit-settled',
-          attempt,
-          ok: outcome.kind === 'success',
-          outcome,
-        }))
-      },
-      (error: unknown) => {
-        if (this.dead(attempt)) return
-        this.run(this.core.dispatch({
-          type: 'submit-settled',
-          attempt,
-          ok: false,
-          message: error instanceof Error ? error.message : String(error),
-        }))
-      },
+      (outcome) => { if (!this.dead(attempt)) this.applySinkOutcome(attempt, outcome) },
+      (error: unknown) => { this.failSink(attempt, error) },
     )
   }
 
-  /** 回车裁决：轮询会话控制器；失败时显示提示并保留草稿，绝不静默降级。 */
+  /** Settle the message being sent as accepted when the sink learns the Host's acceptance before its outcome. */
+  private acceptSink(attempt: SubmitAttempt): void {
+    if (this.dead(attempt) || this.core.sendingAttempt !== attempt) return
+    this.applySinkOutcome(attempt, { kind: 'success' })
+  }
+
+  private applySinkOutcome(attempt: SubmitAttempt, outcome: SubmitOutcome): void {
+    const accepted = outcome.kind === 'success'
+    if (accepted && attempt.attachmentIds.length > 0) {
+      const sent = new Set(attempt.attachmentIds)
+      this.attachmentIds = this.attachmentIds.filter(id => !sent.has(id))
+    }
+    this.dispatchRun(({ type: 'sink-settled', attempt, ok: accepted, outcome }))
+  }
+
+  /** Settle a send that ended without a Host outcome; the draft stays for correction. */
+  private failSink(attempt: SubmitAttempt, error: unknown): void {
+    if (this.dead(attempt)) return
+    this.dispatchRun(({ type: 'sink-settled', attempt, ok: false, message: errorText(error) }))
+  }
+
+  /** Enter adjudication: poll the session controller; failure = notice + draft retained (never a silent downgrade). */
   private adjudicate(attempt: SubmitAttempt, draft: string): void {
     const inputTriggers = this.deps.inputTriggers?.()
     if (inputTriggers === undefined) {
-      // 未挂载流水线：把 '/' 开头文本行当作普通消息。
-      this.run(this.core.dispatch({ type: 'adjudicated', attempt, outcome: undefined }))
+      // No pipeline mounted: the '/' line is an ordinary message.
+      this.dispatchRun(({ type: 'adjudicated', attempt, outcome: undefined }))
       return
     }
-    inputTriggers.adjudicate(draft.trim(), attempt.signal, { images: this.imageIds.length }).then(
+    inputTriggers.adjudicate(draft.trim(), attempt.signal, { attachments: this.attachmentIds.length }).then(
       (outcome: PickOutcome) => {
         if (this.dead(attempt)) return
-        this.run(this.core.dispatch({ type: 'adjudicated', attempt, outcome }))
+        this.dispatchRun(({ type: 'adjudicated', attempt, outcome }))
       },
       (error: unknown) => {
         if (this.dead(attempt)) return
         const message = error instanceof Error ? error.message : String(error)
-        this.run(this.core.dispatch({ type: 'adjudication-failed', attempt, message }))
+        this.dispatchRun(({ type: 'adjudication-failed', attempt, message }))
       },
     )
   }
 
   /**
-   * 提交事务：在会话作用域调用 claim.submit，并由结果 kind 映射 ok。接受图片的
-   * 认领会收到已序列化草稿图片；只有成功结果才清除并释放图片。序列化、传输或
-   * 处理器失败时保留草稿和图片，供用户修正。
+   * The submit transaction: claim.submit against the session scope; ok maps
+   * from the outcome kind. An accepting claim receives the serialized draft
+   * attachments, which are cleared and released only on a success outcome; a
+   * failure (serialize, transport, or handler error) keeps draft and attachments
+   * for correction.
    */
   private beginSubmit(attempt: SubmitAttempt, claim: CommandClaim, args: string): void {
-    const imageIds = claim.images === true ? [...this.imageIds] : []
+    const attachmentIds = claim.attachments === true ? attempt.attachmentIds : []
     Promise.resolve()
       .then(async () => {
-        const images = imageIds.length > 0 ? await this.deps.commandImages.serialize(imageIds) : []
-        // 序列化可能比尝试活得更久，例如大文件或会话销毁；已失效尝试不得到达
-        // Host 执行器。
+        const attachments = attachmentIds.length > 0 ? await this.deps.commandAttachments.serialize(attachmentIds) : []
+        // Serialization may outlive the attempt (large files, session
+        // teardown); a dead attempt must not reach the Host executor.
         if (this.dead(attempt)) return undefined
-        return claim.submit(args, this.deps.actx, images)
+        return claim.submit(args, this.deps.actx, attachments)
       })
       .then(
         (outcome) => {
           if (outcome === undefined || this.dead(attempt)) return
-          if (outcome.kind === 'success' && imageIds.length > 0) {
-            const submitted = new Set(imageIds)
-            this.imageIds = this.imageIds.filter(id => !submitted.has(id))
-            this.deps.commandImages.release(imageIds)
+          if (outcome.kind === 'success' && attachmentIds.length > 0) {
+            const submitted = new Set(attachmentIds)
+            this.attachmentIds = this.attachmentIds.filter(id => !submitted.has(id))
+            this.deps.commandAttachments.release(attachmentIds)
           }
-          this.run(this.core.dispatch({
-            type: 'submit-settled', attempt, ok: outcome.kind === 'success', outcome,
+          this.dispatchRun(({
+            type: 'submit-settled', attempt, ok: outcome.kind === 'success',
+            command: this.projection.command, outcome,
             ...(outcome.kind === 'error' && outcome.text === undefined ? { message: 'command failed' } : {}),
           }))
         },
         (error: unknown) => {
           if (this.dead(attempt)) return
           const message = error instanceof Error ? error.message : String(error)
-          this.run(this.core.dispatch({ type: 'submit-settled', attempt, ok: false, message }))
+          this.dispatchRun(({
+            type: 'submit-settled', attempt, ok: false,
+            command: this.projection.command, message,
+          }))
         },
       )
   }
 
-  /** 迟到结算保护：被取代的尝试和已销毁门面会静默丢弃结果。 */
+  /** Late-settlement guard: superseded attempts and disposed facades drop silently. */
   private dead(attempt: SubmitAttempt): boolean {
     return this.disposed || attempt.signal.aborted
   }
 
   private compose(): InputState {
     const core = this.core.state
-    return { ...core, imageIds: this.imageIds, queue: this.deps.queue?.getSnapshot() ?? EMPTY_QUEUE }
+    return {
+      draft: this.projection.clipboardText,
+      attachmentIds: this.attachmentIds,
+      draftRev: this.rev,
+      phase: core.phase,
+      ...(core.claim !== undefined ? { claim: core.claim } : {}),
+      occurrences: this.projection.occurrences,
+      queue: this.deps.inbox?.getSnapshot()?.['next-turn'] ?? EMPTY_QUEUE,
+    }
   }
 
   private publish(): void {
     const next = this.compose()
     this.state.set(next)
-    const mirroredDraft = projectClipboard(next)
-    if (mirroredDraft !== this.lastMirroredDraft) {
-      this.lastMirroredDraft = mirroredDraft
-      this.mirrorFn?.(mirroredDraft)
+    const draft = this.draftSnapshot
+    if (draft !== this.lastPublishedDraft) {
+      this.lastPublishedDraft = draft
+      this.persistDraft?.(draft)
     }
   }
 }

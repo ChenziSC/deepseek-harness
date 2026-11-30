@@ -24,16 +24,34 @@
       "path": "../../core/agent-default-model"
     },
     {
+      "path": "../../preset/agent-preset-registry"
+    },
+    {
       "path": "../../llm/llm"
     },
     {
       "path": "../../core/session"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../boot/cmdline"
     },
     {
-      "path": "../../boot/cmdline"
+      "path": "../../session-query/session-query"
+    },
+    {
+      "path": "../../fs/fs"
+    },
+    {
+      "path": "../../subagent/subagent"
+    },
+    {
+      "path": "../../interaction/permission-presets"
+    },
+    {
+      "path": "../../sandbox/sandbox-policy"
+    },
+    {
+      "path": "../../interaction/user-approval"
     }
   ]
 }

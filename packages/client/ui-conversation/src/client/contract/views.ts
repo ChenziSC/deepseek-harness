@@ -1,10 +1,5 @@
-/** Shared conversation view, selection, and store-state contracts. */
-
-/** Tool call identity as carried on the wire (branded upstream in connection). */
-export type CallId = string
-
-/** Selection target for the details linkage channel (toolcall is the step special case). */
-export interface SelectionTarget { turnSeq: number; stepSeq?: number; callId?: CallId; toolName?: string }
+/** Conversation view and session-local presentation state. */
+import type { DraftInput } from './draft-editor.ts'
 
 /**
  * One conversation view tab, projected from a 'conversation.view' slot
@@ -13,20 +8,42 @@ export interface SelectionTarget { turnSeq: number; stepSeq?: number; callId?: C
 export interface ViewTab { id: string; label: string }
 
 /**
- * Per-session state shared by conversation, chat-view, and details slots.
- * Unknown persisted view ids fall back to the stable Chat view.
+ * Session entities a Conversation View can be asked to reveal, keyed by kind.
+ * Plugins add kinds by declaration merging; every value stays JSON-serializable because
+ * `viewRequest` is persisted with the Conversation store.
  */
-export interface ChatStoreState {
-  /** Details-linkage channel (conversation writes, details reads). */
-  selection: SelectionTarget | null
+export interface ConversationFocusMap {
+  /** One tool call. */
+  'tool-call': { readonly callId: string }
+  /** One model request, addressed by its turn and the step that issued it. */
+  'request': { readonly turn: number; readonly step: number }
+}
+
+/** Kind tag of a {@link ConversationFocus}. */
+export type ConversationFocusKind = keyof ConversationFocusMap
+
+/** One addressable Session entity. */
+export type ConversationFocus = {
+  [K in ConversationFocusKind]: { readonly kind: K } & ConversationFocusMap[K]
+}[ConversationFocusKind]
+
+/** One-shot focus request addressed to a Conversation View. */
+export interface ConversationViewRequest {
+  /** Target `conversation.view` entry id. */
+  readonly view: string
+  /** Session entity the View reveals. */
+  readonly focus: ConversationFocus
+}
+
+/** Per-session state owned by the target-neutral Conversation shell. */
+export interface ConversationStoreState {
   /** Composer draft (persisted; survives session switches and reloads). */
-  draft: string
-  /** Active conversation view id ('conversation.view' entry id); null falls back to Chat. */
+  draft: DraftInput
+  /** Preferred `conversation.view` entry id; null resolves to Chat when registered. */
   view: string | null
   /**
-   * One-shot inspect handoff: chat writes the call to reveal, the trajectory
-   * view consumes it and acknowledges by clearing. Read with `?? null` —
-   * persisted snapshots from before this field rehydrate without it.
+   * Focus request consumed and acknowledged by the addressed View. Rehydrated from storage without
+   * validation; read it through `restoredViewRequest`.
    */
-  inspect: { callId: CallId } | null
+  viewRequest: ConversationViewRequest | null
 }

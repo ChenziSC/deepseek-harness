@@ -1,20 +1,28 @@
 /**
- * 声明式 slot 的 React 渲染器。每配置项绑定负责执行子项授权，配置项边界负责隔离
- * 注册方失败。
+ * React renderer for declarative slots. Per-entry bindings enforce child
+ * authorization, and entry boundaries contain registrant failures.
  */
-import { Component, useMemo, useState, useSyncExternalStore, type FC, type ReactNode } from 'react'
 import {
-  SlotOwnershipError, StaleAuthorizationError,
-  type ChainRenderOpts, type HostObservable, type LocaleFace, type RenderOpts,
-  type SessionMaybeProvideInfo, type SessionProvideInfo, type SlotRenderer, type SlotRendererHost,
-  type SlotScope, type StoredEntry, type Translate,
-} from '@deepseek-ai/dsh-client-ui-slots'
+  Component, createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore,
+  type FC, type ReactNode,
+} from 'react'
 import {
-  HostContext, SessionMaybeProvider, SessionProvider, SlotAssemblyError, maybeObservableHook,
-  observableHook, projectionHook, useHost, useSessionMaybeProvideInfo,
-} from './session-provider.tsx'
+  SlotOwnershipError, StaleAuthorizationError, standardHookPropName,
+  type ChainRenderOpts, type HocRenderOpts, type HostObservable, type KeyedStandardSource, type LocaleFace,
+  type RenderFactorySlot, type RenderOpts,
+  type ScopedStandardSourceBinding, type SessionAreaProps, type SessionProviderComponent, type SlotRenderer,
+  type SlotEntryDef, type SlotRendererHost, type SlotScope, type SlotScopeAdapter, type SlotSpec, type StandardSourceBinding,
+  type StoredEntry, type StoredFactory, type Translate,
+} from '@deepseek-ai/dsh-client-ui-slots/client'
+import {
+  HostContext, RootStandardProvider, ScopeBindingProvider, ScopeProvider,
+  keyedObservableHook, maybeObservableHook, observableHook, useHost, useRootBinding,
+  useScopeBinding,
+} from './bindings.tsx'
+import { SlotAssemblyError } from './errors.ts'
 
 type InjectedProps = Record<string, unknown>
+type SlotAnchorTag = 'div' | 'span'
 
 type SlotHookFactory = (standard: InjectedProps, hookContext: unknown) => unknown
 type SlotHookFactories = Readonly<Record<string, SlotHookFactory>>
@@ -24,14 +32,40 @@ interface BoundSlotInject {
   readonly slotHookFactories?: SlotHookFactories | undefined
 }
 
-type RenderSlotBinding = (key: string, owner: object, opts?: RenderOpts) => ReactNode
+/** Type-erased outlet options: every kind's dispatch fields, validated by the typed render shares. */
+type OutletOpts = RenderOpts & ChainRenderOpts & Partial<HocRenderOpts>
+
+type RenderSlotBinding = (key: string, owner: object, opts?: OutletOpts) => ReactNode
 
 type RenderSlotChainBinding = (key: string, owner: object, opts?: ChainRenderOpts) => ReactNode
 
+type FactoryRenderOwner = StoredEntry | StoredFactory
+const factoryRenderCache = new WeakMap<FactoryRenderOwner, RenderFactorySlot>()
+
+function boundRenderFactorySlot(caller: FactoryRenderOwner): RenderFactorySlot {
+  let render = factoryRenderCache.get(caller)
+  if (render !== undefined) return render
+  render = ((name: string, props: object, options?: {
+    slots?: Readonly<Record<string, FC<InjectedProps>>>
+    fallback?: ReactNode
+  }) => (
+    <FactoryOutlet
+      name={name}
+      inputProps={props}
+      slots={options?.slots}
+      fallback={options?.fallback}
+      caller={caller}
+    />
+  )) as RenderFactorySlot
+  factoryRenderCache.set(caller, render)
+  return render
+}
+
 /**
- * 每配置项 renderSlot 绑定。每个配置项的绑定标识稳定，避免记忆化组件因无关重渲染
- * 重新订阅；绑定与配置项一同结束。配置项 dispose 后若保留闭包仍被调用，会命中
- * ledger 存在性检查并抛错。
+ * Per-entry renderSlot bindings. The binding is identity-stable per entry
+ * (memoized components must not resubscribe on unrelated re-renders) and dies
+ * with the entry: a retained closure calling after the entry's disposal hits
+ * the in-ledger check and throws.
  */
 const renderSlotCache = new WeakMap<StoredEntry, RenderSlotBinding>()
 
@@ -42,7 +76,7 @@ function boundRenderSlot(host: SlotRendererHost, entry: StoredEntry): RenderSlot
       if (!host.isLive(entry)) {
         throw new StaleAuthorizationError(`renderSlot('${key}') from a disposed registration`)
       }
-      // 普通 JavaScript 的后备保护；类型化调用方已经收窄到已声明键。
+      // Plain-JS backstop; typed callers are narrowed to the declared keys.
       const declared = entry.children?.[key]
       if (declared === undefined) {
         throw new SlotOwnershipError(`slot '${key}' is not declared by this entry's children`)
@@ -50,7 +84,7 @@ function boundRenderSlot(host: SlotRendererHost, entry: StoredEntry): RenderSlot
       if (declared.kind === 'chain') {
         throw new SlotOwnershipError(`slot '${key}' is declared 'chain' — use renderSlotChain`)
       }
-      return <SlotOutlet slotKey={key} ownerProps={owner} opts={opts} />
+      return <SlotOutlet slotKey={key} ownerProps={owner} opts={opts} declaredInline={declared.inline === true} moduleName={entry.module ?? ''} />
     }
     renderSlotCache.set(entry, binding)
   }
@@ -58,9 +92,10 @@ function boundRenderSlot(host: SlotRendererHost, entry: StoredEntry): RenderSlot
 }
 
 /**
- * 每配置项 renderSlotChain 绑定：标识在配置项内稳定，与 renderSlot 使用相同缓存轴，
- * 每帧分发不得重建绑定，并随配置项结束。chain kind 检查是声明检查对应的普通
- * JavaScript 后备保护；类型化调用方已经收窄到 chain 键。
+ * Per-entry renderSlotChain bindings: identity-stable per entry (same cache
+ * axis as renderSlot — a per-frame dispatch must not rebuild the binding) and
+ * dead with the entry. The chain-kind check is the plain-JS backstop twin of
+ * the declaration check; typed callers are narrowed to chain keys.
  */
 const renderSlotChainCache = new WeakMap<StoredEntry, RenderSlotChainBinding>()
 
@@ -78,46 +113,117 @@ function boundRenderSlotChain(host: SlotRendererHost, entry: StoredEntry): Rende
       if (declared.kind !== 'chain') {
         throw new SlotOwnershipError(`slot '${key}' is declared '${declared.kind}', not 'chain' — use renderSlot`)
       }
-      return <SlotOutlet slotKey={key} ownerProps={owner} opts={opts} />
+      return <SlotOutlet slotKey={key} ownerProps={owner} opts={opts} declaredInline={declared.inline === true} moduleName={entry.module ?? ''} />
     }
     renderSlotChainCache.set(entry, binding)
   }
   return binding
 }
 
-/**
- * inject 结果缓存：根配置项按配置项缓存，会话配置项按“配置项 × provide bundle”缓存。
- * WeakMap 键是 entry/info 对象，分别在注册和会话作用域内标识稳定，因此缓存生命周期
- * 与其记忆化值使用相同轴。
- */
-const rootInjectCache = new WeakMap<StoredEntry, InjectedProps>()
-const sessionInjectCache = new WeakMap<StoredEntry, WeakMap<SessionProvideInfo, InjectedProps>>()
-const sessionMaybeInjectCache = new WeakMap<StoredEntry, WeakMap<SessionMaybeProvideInfo, InjectedProps>>()
-
-const EMPTY_INJECTED_PROPS: InjectedProps = {}
-
-function runInject(entry: StoredEntry, info: SessionMaybeProvideInfo | undefined, actions: object | undefined): InjectedProps {
-  const inject = entry.inject
-  if (!inject) return EMPTY_INJECTED_PROPS
-  // 从声明推导位置参数：会话作用域使用 sessionId，声明存储时加入烘焙后的 actions。
-  const args: unknown[] = []
-  if (info !== undefined) args.push(info.sessionId)
-  if (actions !== undefined) args.push(actions)
-  return bindInjectHooks((inject as (...args: unknown[]) => InjectedProps)(...args))
+/** A Factory's child-slot methods: `renderSlot`, and `renderSlotChain` when it declares a chain child. */
+interface FactoryChildKit {
+  renderSlot: RenderSlotBinding
+  renderSlotChain?: RenderSlotBinding
 }
 
 /**
- * 在现有缓存轴上规范化一个配置项所有的 inject 接口。其 hooks 分区继续遵循原始的
- * 仅 Observable 约定。
+ * By Factory, then by the Factory or caller registration that supplies the Components calling the methods.
+ * `chain` records once per Factory whether it declares a chain child.
  */
-function bindInjectHooks(face: InjectedProps): InjectedProps {
+const factoryChildKits = new WeakMap<StoredFactory, {
+  chain: boolean
+  bySupplier: WeakMap<FactoryRenderOwner, FactoryChildKit>
+}>()
+
+/**
+ * Child-slot methods for the Components `supplier` provides to a Factory: the Factory for its own Component
+ * and fallback locals, an occurrence's caller for a local it selected. The Factory's declarations authorize
+ * each call; the fallback and children a call passes belong to `supplier` wherever the outlet renders.
+ */
+function factoryChildKit(host: SlotRendererHost, definition: StoredFactory, supplier: FactoryRenderOwner): FactoryChildKit | undefined {
+  const children = definition.children
+  if (children === undefined) return undefined
+  let cached = factoryChildKits.get(definition)
+  if (cached === undefined) {
+    cached = { chain: Object.values(children).some(spec => spec.kind === 'chain'), bySupplier: new WeakMap() }
+    factoryChildKits.set(definition, cached)
+  }
+  let kit = cached.bySupplier.get(supplier)
+  if (kit !== undefined) return kit
+  const moduleName = supplier.module ?? ''
+  kit = {
+    renderSlot: (key, owner, opts) => {
+      if (!host.isFactoryLive(definition)) {
+        throw new StaleAuthorizationError(`renderSlot('${key}') from a disposed Factory`)
+      }
+      const declared = children[key]
+      if (declared === undefined) throw new SlotOwnershipError(`slot '${key}' is not declared by this Factory`)
+      if (declared.kind === 'chain') throw new SlotOwnershipError(`slot '${key}' is declared 'chain' — use renderSlotChain`)
+      return <SlotOutlet slotKey={key} ownerProps={owner} opts={opts} declaredInline={declared.inline === true} moduleName={moduleName} />
+    },
+  }
+  if (cached.chain) {
+    kit.renderSlotChain = (key, owner, opts) => {
+      if (!host.isFactoryLive(definition)) {
+        throw new StaleAuthorizationError(`renderSlotChain('${key}') from a disposed Factory`)
+      }
+      const declared = children[key]
+      if (declared === undefined) throw new SlotOwnershipError(`slot '${key}' is not declared by this Factory`)
+      if (declared.kind !== 'chain') {
+        throw new SlotOwnershipError(`slot '${key}' is declared '${declared.kind}', not 'chain' — use renderSlot`)
+      }
+      return <SlotOutlet slotKey={key} ownerProps={owner} opts={opts} declaredInline={declared.inline === true} moduleName={moduleName} />
+    }
+  }
+  cached.bySupplier.set(supplier, kit)
+  return kit
+}
+
+/**
+ * Inject results cache: root entries per entry, session entries per
+ * (entry x scope binding). WeakMap keys are entry/binding objects (both
+ * identity-stable per registration/session scope), so cache lifetime rides
+ * the same axes as the values it memoizes.
+ */
+const rootInjectCache = new WeakMap<StoredEntry, InjectedProps>()
+const sessionInjectCache = new WeakMap<StoredEntry, WeakMap<StandardSourceBinding, InjectedProps>>()
+const sessionMaybeInjectCache = new WeakMap<StoredEntry, WeakMap<StandardSourceBinding, InjectedProps>>()
+
+const EMPTY_INJECTED_PROPS: InjectedProps = {}
+
+function runInject(
+  entry: Pick<StoredEntry, 'inject'>,
+  binding: StandardSourceBinding | undefined,
+  actions: object | undefined,
+): InjectedProps {
+  const inject = entry.inject
+  if (!inject) return EMPTY_INJECTED_PROPS
+  // Declaration-derived positional arguments: sessionId for session scope,
+  // baked actions when a store is declared.
+  const args: unknown[] = []
+  if (binding !== undefined) args.push(binding.key)
+  if (actions !== undefined) args.push(actions)
+  return bindInjectSources((inject as (...args: unknown[]) => InjectedProps)(...args))
+}
+
+/** Bind one entry-owned inject face on its existing cache axis. */
+function bindInjectSources(face: InjectedProps): InjectedProps {
   const sources = face['hooks']
-  if (sources === undefined) return face
-  const { hooks: _hooks, ...rest } = face
+  const keyedSources = face['keyedHooks']
+  if (sources === undefined && keyedSources === undefined) return face
+  const { hooks: _hooks, keyedHooks: _keyedHooks, ...rest } = face
   const bound: InjectedProps = rest
-  for (const [name, source] of Object.entries(sources as Record<string, HostObservable<unknown>>)) {
-    const hookName = `use${name[0]?.toUpperCase() ?? ''}${name.slice(1)}`
+  for (const [name, source] of Object.entries(
+    (sources ?? {}) as Record<string, HostObservable<unknown>>,
+  )) {
+    const hookName = standardHookPropName(name)
     bound[hookName] = observableHook(source)
+  }
+  for (const [name, source] of Object.entries(
+    (keyedSources ?? {}) as Record<string, KeyedStandardSource>,
+  )) {
+    const hookName = standardHookPropName(name)
+    bound[hookName] = keyedObservableHook(source)
   }
   return bound
 }
@@ -125,7 +231,7 @@ function bindInjectHooks(face: InjectedProps): InjectedProps {
 const slotInjectCache = new WeakMap<object, BoundSlotInject>()
 const EMPTY_SLOT_INJECT: BoundSlotInject = { props: EMPTY_INJECTED_PROPS }
 
-/** 按稳定对象标识规范化一个分发器所有的 inject 接口。 */
+/** Normalize one dispatcher-owned inject face by its stable object identity. */
 function cachedSlotInject(face: object | undefined): BoundSlotInject {
   if (face === undefined) return EMPTY_SLOT_INJECT
   let bound = slotInjectCache.get(face)
@@ -140,7 +246,7 @@ function cachedSlotInject(face: object | undefined): BoundSlotInject {
   const props: InjectedProps = rest
   let factories: Record<string, SlotHookFactory> | undefined
   for (const [name, definition] of Object.entries(definitions as Record<string, unknown>)) {
-    const hookName = `use${name[0]?.toUpperCase() ?? ''}${name.slice(1)}`
+    const hookName = standardHookPropName(name)
     if (typeof definition === 'function') {
       factories ??= {}
       factories[name] = definition as SlotHookFactory
@@ -155,7 +261,7 @@ function cachedSlotInject(face: object | undefined): BoundSlotInject {
   return bound
 }
 
-/** 为一次稳定 renderSlot 调用绑定延迟执行的 slot 级工厂。 */
+/** Bind deferred slot-level factories for one stable renderSlot occurrence. */
 function bindSlotHookFactories(
   factories: SlotHookFactories,
   standard: InjectedProps,
@@ -163,7 +269,7 @@ function bindSlotHookFactories(
 ): InjectedProps {
   const hooks: InjectedProps = {}
   for (const [name, factory] of Object.entries(factories)) {
-    const hookName = `use${name[0]?.toUpperCase() ?? ''}${name.slice(1)}`
+    const hookName = standardHookPropName(name)
     hooks[hookName] = factory(standard, hookContext)
   }
   return hooks
@@ -178,43 +284,45 @@ function cachedRootInject(entry: StoredEntry, actions: object | undefined): Inje
   return props
 }
 
-function cachedSessionInject(entry: StoredEntry, info: SessionProvideInfo, actions: object | undefined): InjectedProps {
-  let perInfo = sessionInjectCache.get(entry)
-  if (!perInfo) {
-    perInfo = new WeakMap()
-    sessionInjectCache.set(entry, perInfo)
+function cachedSessionInject(entry: StoredEntry, binding: StandardSourceBinding, actions: object | undefined): InjectedProps {
+  let perBinding = sessionInjectCache.get(entry)
+  if (!perBinding) {
+    perBinding = new WeakMap()
+    sessionInjectCache.set(entry, perBinding)
   }
-  let props = perInfo.get(info)
+  let props = perBinding.get(binding)
   if (!props) {
-    props = runInject(entry, info, actions)
-    perInfo.set(info, props)
+    props = runInject(entry, binding, actions)
+    perBinding.set(binding, props)
   }
   return props
 }
 
 function cachedSessionMaybeInject(
   entry: StoredEntry,
-  info: SessionMaybeProvideInfo,
+  binding: StandardSourceBinding,
   actions: object | undefined,
 ): InjectedProps {
-  let perInfo = sessionMaybeInjectCache.get(entry)
-  if (!perInfo) {
-    perInfo = new WeakMap()
-    sessionMaybeInjectCache.set(entry, perInfo)
+  let perBinding = sessionMaybeInjectCache.get(entry)
+  if (!perBinding) {
+    perBinding = new WeakMap()
+    sessionMaybeInjectCache.set(entry, perBinding)
   }
-  let props = perInfo.get(info)
+  let props = perBinding.get(binding)
   if (!props) {
-    props = runInject(entry, info, actions)
-    perInfo.set(info, props)
+    props = runInject(entry, binding, actions)
+    perBinding.set(binding, props)
   }
   return props
 }
 
 /**
- * locale `t` seat 绑定，按“接口、命名空间、revision”缓存。revision 有意成为缓存键
- * 的一部分：切换 locale 会为每个命名空间创建新函数引用，使接收 `t` 的
- * `React.memo` 组件通过普通浅比较重渲染。新鲜度由标识承载，不需要额外失效通道。
- * 同一 revision 内引用保持稳定，记忆化子项不会因无关重渲染抖动。
+ * Locale `t` seat bindings, cached per (face, namespace, revision). The
+ * revision is part of the cache key ON PURPOSE: a locale switch mints a NEW
+ * function reference per namespace, so `React.memo` components taking `t`
+ * re-render through ordinary shallow comparison — freshness rides identity,
+ * no extra invalidation channel. Within one revision the reference is stable
+ * (memoized children do not churn on unrelated re-renders).
  */
 const localeSeatCache = new WeakMap<LocaleFace, Map<string, { revision: number; t: Translate }>>()
 
@@ -228,7 +336,7 @@ function localeSeat(face: LocaleFace, ns: string): Translate {
   const cached = perNs.get(ns)
   if (cached && cached.revision === revision) return cached.t
   const bound = face.bind(ns)
-  // 每个 revision 创建新包装函数，因为 bind() 本身可能返回稳定引用。
+  // Fresh wrapper per revision: bind() itself may return a stable reference.
   const t: Translate = (key, params) => bound(key, params)
   perNs.set(ns, { revision, t })
   return t
@@ -238,9 +346,10 @@ const noopSubscribe = (): (() => void) => () => {}
 const zeroRevision = (): number => 0
 
 /**
- * 每接口 subscribe/getSnapshot 闭包对，按接口标识缓存。接口是所有 outlet 共享的
- * 全局数据源；subscribe 引用变化时 uSES 会重新订阅。如果每次渲染创建新闭包，
- * 每个 outlet 每次渲染都会产生一次取消订阅与重新订阅。
+ * Per-face subscribe/getSnapshot closure pair. Cached by face identity: the
+ * face is one global source shared by every outlet, and uSES resubscribes
+ * whenever the subscribe reference changes — fresh closures per render would
+ * churn one unsubscribe/resubscribe pair per outlet per render.
  */
 const localeSubscriptionCache = new WeakMap<LocaleFace, {
   subscribe: (fn: () => void) => () => void
@@ -260,10 +369,12 @@ function localeSubscription(face: LocaleFace): { subscribe: (fn: () => void) => 
 }
 
 /**
- * 让 outlet 订阅已安装 locale 接口的 revision。未安装时使用 0；两种情况都恰好进行
- * 一次 uSES 调用，以保持钩子顺序稳定。切换 locale 时每个 outlet 都会重渲染，
- * 配置项主体再按新 revision 重新推导 `t` seat。接口必须在首次需要它的渲染前安装，
- * 后出现的接口没有通道通知已经挂载的 outlet。
+ * Subscribe an outlet to the installed locale face's revision (0 while none
+ * is installed — exactly one uSES call either way, keeping hook order
+ * stable). Every outlet re-renders on a locale switch; entry bodies then
+ * re-derive their `t` seat at the new revision. The face must be installed
+ * before the first render that needs it — a face appearing later has no
+ * notification channel to already-mounted outlets.
  */
 function useLocaleRevision(face: LocaleFace | undefined): number {
   const subscription = face !== undefined ? localeSubscription(face) : undefined
@@ -274,11 +385,14 @@ function useLocaleRevision(face: LocaleFace | undefined): number {
 }
 
 /**
- * 配置项边界使用的、按配置项标识生成的 React key。outlet 通过错误边界为每个位置
- * 渲染一个胜出项，包括 single/keyed/list 单元格头和 chain 选举。如果没有 key，
- * 在配置项 A 上失败的边界会跨胜出项变化继续存在，例如重新选举、退出后的遮蔽回退、
- * HMR 重新注册，进而继续遮蔽健康的配置项 B。按配置项标识设置 key，可在胜出项变化
- * 时重新挂载全新边界；配置项在一次注册内标识稳定，因此同一胜出项期间 key 稳定。
+ * Entry-identity React keys for entry boundaries. An outlet renders one
+ * winner per position (single/keyed/list/hoc cell head, chain election) through
+ * an error boundary; without a key, a boundary that failed on entry A would
+ * survive a winner change (re-election, shadowing fallback after an
+ * abdication, HMR re-registration) and keep a healthy entry B blacked out.
+ * Keying by entry identity remounts the boundary fresh whenever the winner
+ * changes (entries are identity-stable per registration, so the key is
+ * stable while the same entry stays the winner).
  */
 let nextEntryKey = 0
 const entryKeys = new WeakMap<StoredEntry, number>()
@@ -292,19 +406,75 @@ function entryKeyOf(entry: StoredEntry): number {
   return key
 }
 
+let nextSessionGenerationKey = 0
+const sessionGenerationKeys = new WeakMap<object, number>()
+
+function sessionGenerationKeyOf(binding: ScopedStandardSourceBinding): number {
+  let key = sessionGenerationKeys.get(binding.ctx)
+  if (key === undefined) {
+    key = nextSessionGenerationKey++
+    sessionGenerationKeys.set(binding.ctx, key)
+  }
+  return key
+}
+
 /**
- * 按配置项隔离：一个注册方在组件渲染或 inject 工厂中崩溃，不得拖垮同级项。装配
- * 错误（例如提供方缺失）会重新抛出；接线错误的 shell 必须明确失败，不能降级为回退。
- * 每次捕获都通过 ledger 的监督 seam `onEntryError` 报告。对支持遮蔽的 kind，报告
- * 会使配置项退出，outlet 重新渲染该单元格的下一个存活项；边界崩溃界面只显示到
- * 重渲染落地。单元格耗尽时则永久显示，此后崩溃界面归 outlet 所有。
+ * An error thrown by the content a hoc layer wraps. Layer boundaries pass it
+ * through untouched, so content failures never retire or blame a layer; the
+ * hoc outlet rethrows the original error to the boundaries above it.
+ */
+class HocContentError extends Error {
+  readonly original: unknown
+  constructor(original: unknown) {
+    super('hoc slot content failed', { cause: original })
+    this.original = original
+  }
+}
+
+/** Wrap the content inside one hoc layer: its errors leave as {@link HocContentError}. */
+class HocContentBoundary extends Component<{ children: ReactNode }> {
+  static getDerivedStateFromError(error: unknown): never {
+    throw error instanceof HocContentError ? error : new HocContentError(error)
+  }
+  override render(): ReactNode {
+    return this.props.children
+  }
+}
+
+/** Surround a hoc slot's composed layers: content errors continue upward as their original error. */
+class HocOutletBoundary extends Component<{ children: ReactNode }> {
+  static getDerivedStateFromError(error: unknown): never {
+    throw error instanceof HocContentError ? error.original : error
+  }
+  override render(): ReactNode {
+    return this.props.children
+  }
+}
+
+/**
+ * Per-entry isolation: one registrant crashing (component render or inject
+ * factory) must not take down siblings. Assembly errors (missing providers)
+ * rethrow — a miswired shell must fail loud, not degrade into fallbacks.
+ * Every catch reports through `onEntryError` (the ledger's supervision
+ * seam); for shadowing kinds the report abdicates the entry, the outlet
+ * re-renders onto the cell's next survivor, and this boundary's crash face
+ * only shows until that re-render lands (permanently once the cell is dry —
+ * the outlet then owns the crash face). A hoc layer supplies `crashed`, its
+ * inner content, which replaces the crash face for the rest of this mount;
+ * hoc reports do not abdicate.
  */
 class SlotErrorBoundary extends Component<
-  { slotKey: string; onEntryError: (error: unknown) => void; children: ReactNode }, { failed: boolean }
+  {
+    slotKey: string
+    anchor?: SlotAnchorTag
+    crashed?: ReactNode
+    onEntryError: (error: unknown) => void
+    children: ReactNode
+  }, { failed: boolean }
 > {
   override state = { failed: false }
   static getDerivedStateFromError(error: unknown): { failed: boolean } {
-    if (error instanceof SlotAssemblyError) throw error
+    if (error instanceof SlotAssemblyError || error instanceof HocContentError) throw error
     return { failed: true }
   }
   override componentDidCatch(error: unknown): void {
@@ -312,122 +482,194 @@ class SlotErrorBoundary extends Component<
     this.props.onEntryError(error)
   }
   override render(): ReactNode {
-    if (this.state.failed) return <div data-slot-error={this.props.slotKey} />
+    const Anchor = this.props.anchor ?? 'div'
+    if (this.state.failed) {
+      return this.props.crashed === undefined ? <Anchor data-plugin="" data-slot-error={this.props.slotKey} /> : this.props.crashed
+    }
     return this.props.children
   }
 }
 
-interface StandardPropsCache {
-  readonly root: InjectedProps
-  readonly session: WeakMap<SessionMaybeProvideInfo, InjectedProps>
-  readonly sessionMaybe: WeakMap<SessionMaybeProvideInfo, InjectedProps>
+/** Contain one Factory occurrence without retiring the shared definition. */
+/* jscpd:ignore-start */
+class FactoryErrorBoundary extends Component<
+  { name: string; anchor: SlotAnchorTag; onEntryError: (error: unknown) => void; children: ReactNode }, { failed: boolean }
+> {
+  override state = { failed: false }
+  static getDerivedStateFromError(error: unknown): { failed: boolean } {
+    if (error instanceof SlotAssemblyError) throw error
+    return { failed: true }
+  }
+  override componentDidCatch(error: unknown): void {
+    console.error(`slot factory occurrence crashed in '${this.props.name}':`, error)
+    this.props.onEntryError(error)
+  }
+  override render(): ReactNode {
+    const { anchor: Anchor, name, children } = this.props
+    return this.state.failed ? <Anchor data-plugin="" data-factory-error={name} /> : children
+  }
 }
+/* jscpd:ignore-end */
 
-const standardPropsCache = new WeakMap<SlotRendererHost, StandardPropsCache>()
+const rootStandardCache = new WeakMap<StandardSourceBinding, InjectedProps>()
+const sessionStandardCache = new WeakMap<StandardSourceBinding, WeakMap<StandardSourceBinding, InjectedProps>>()
+const sessionMaybeStandardCache = new WeakMap<StandardSourceBinding, WeakMap<StandardSourceBinding, InjectedProps>>()
 
-/** 上下文 Hook 工厂使用的稳定官方属性对象。 */
-function standardProps(
-  host: SlotRendererHost,
-  scope: SlotScope,
-  info: SessionMaybeProvideInfo | undefined,
+/** Materialize one binding into stable framework Hook and plain-prop seats. */
+function materializeStandardBinding(
+  binding: StandardSourceBinding,
+  optional: boolean,
+  defaultKey?: string,
 ): InjectedProps {
-  let cache = standardPropsCache.get(host)
-  if (cache === undefined) {
-    cache = {
-      root: {
-        useSessions: observableHook(host.sessions.list),
-        useWorkspaces: observableHook(host.workspaces.list),
-      },
-      session: new WeakMap(),
-      sessionMaybe: new WeakMap(),
+  const standard: InjectedProps = { ...binding.props }
+  for (const [name, source] of Object.entries(binding.hooks)) {
+    if (source === undefined && !optional) {
+      throw new SlotAssemblyError(`strict standard hook '${name}' has no source`)
     }
-    standardPropsCache.set(host, cache)
+    standard[standardHookPropName(name)] = optional
+      ? maybeObservableHook(source)
+      : observableHook(source as HostObservable<unknown>)
   }
-  if (scope === 'root') return cache.root
-  if (info === undefined) throw new SlotAssemblyError(`scope '${scope}' rendered without session provide info`)
-  const byInfo = scope === 'session' ? cache.session : cache.sessionMaybe
-  let standard = byInfo.get(info)
-  if (standard !== undefined) return standard
-  standard = { ...cache.root }
-  for (const [name, source] of Object.entries(info.hooks)) {
-    const hookName = `use${name[0]?.toUpperCase() ?? ''}${name.slice(1)}`
-    if (scope === 'session-maybe') {
-      standard[hookName] = maybeObservableHook(source)
-    } else {
-      if (source === undefined) throw new SlotAssemblyError(`strict session hook '${name}' has no source`)
-      standard[hookName] = observableHook(source)
+  for (const [name, source] of Object.entries(binding.keyedHooks)) {
+    if (source === undefined && !optional) {
+      throw new SlotAssemblyError(`strict keyed standard hook '${name}' has no source resolver`)
     }
+    standard[standardHookPropName(name)] = keyedObservableHook(source, defaultKey)
   }
-  Object.assign(standard, info.props)
-  standard['sessionId'] = info.sessionId
-  standard['useProjection'] = projectionHook(info)
-  byInfo.set(info, standard)
   return standard
 }
 
+/** Stable official-props object used by contextual Hook factories. */
+function standardProps(
+  scope: SlotScope,
+  rootBinding: StandardSourceBinding,
+  scopeBinding: StandardSourceBinding | undefined,
+): InjectedProps {
+  let root = rootStandardCache.get(rootBinding)
+  if (root === undefined) {
+    root = materializeStandardBinding(rootBinding, false)
+    rootStandardCache.set(rootBinding, root)
+  }
+  if (scope === 'root') return root
+  if (scopeBinding === undefined) throw new SlotAssemblyError(`scope '${scope}' rendered without a standard-source binding`)
+  const cache = scope === 'session' ? sessionStandardCache : sessionMaybeStandardCache
+  let perScope = cache.get(rootBinding)
+  if (perScope === undefined) {
+    perScope = new WeakMap()
+    cache.set(rootBinding, perScope)
+  }
+  let standard = perScope.get(scopeBinding)
+  if (standard !== undefined) return standard
+  standard = {
+    ...materializeStandardBinding(rootBinding, false, scopeBinding.key),
+    ...materializeStandardBinding(scopeBinding, scope === 'session-maybe'),
+  }
+  perScope.set(scopeBinding, standard)
+  return standard
+}
+
+const scopeAreaCache = new WeakMap<SlotScopeAdapter, SessionProviderComponent>()
+
+/** Bind one domain-owned scope area renderer to the current scope binding. */
+function scopeAreaProvider(adapter: SlotScopeAdapter): SessionProviderComponent {
+  let Provider = scopeAreaCache.get(adapter)
+  if (Provider !== undefined) return Provider
+  if (adapter.renderArea === undefined) {
+    throw new SlotAssemblyError("scope 'session' adapter does not provide its area renderer")
+  }
+  const renderArea = adapter.renderArea.bind(adapter)
+  Provider = function ScopeAreaProvider(props: SessionAreaProps): ReactNode {
+    const inherited = useScopeBinding()
+    const explicit = Object.hasOwn(props, 'session')
+    const source = adapter.bindingSource(props.session)
+    const resolved = useSyncExternalStore(
+      listener => source.subscribe(listener),
+      () => source.getSnapshot(),
+      () => source.getSnapshot(),
+    )
+    const binding = explicit ? resolved : inherited
+    return (
+      <ScopeBindingProvider binding={binding}>
+        {renderArea(binding, props)}
+      </ScopeBindingProvider>
+    )
+  }
+  scopeAreaCache.set(adapter, Provider)
+  return Provider
+}
+
 /**
- * 两种 scope 分支共用的标准工具包合成：全局 useSessions/useWorkspaces 钩子；
- * 每会话 provide bundle，其中每个 `hooks` 数据源转换为 `use<Name>` 选择器钩子，
- * useSession 只是 runtime 自身的 `session` 贡献，无需特例，`props` 则原样展开；
- * 已声明时加入存储对；声明 children 时加入 renderSlot 绑定；children 声明会话作用域
- * slot 时加入 SessionProvider seat。宿主只交付裸可观察数据源，钩子不会跨越宿主约定；
- * 所有钩子都在这里绑定并由 observableHook 按数据源缓存，因此每次渲染展开新的工具包
- * 对象不会使子项订阅抖动。
+ * Standard-kit synthesis shared by both scope branches: the global
+ * useSessions/useWorkspaces hooks, the per-session provide bundle (every
+ * `hooks` source becomes a `use<Name>` selector hook — useSession is the
+ * runtime's own 'session' contribution, no special case — and `props` spread
+ * verbatim), the store pair when declared, the renderSlot binding when
+ * children are declared, and the SessionProvider seat when the children
+ * declare a session-scope slot. Hosts hand out BARE observable sources
+ * (hooks never cross the host contract); every hook is bound HERE, cached
+ * per source (observableHook), so spreading a fresh kit object per render
+ * never churns child subscriptions.
  */
 function standardKit(
   host: SlotRendererHost,
   entry: StoredEntry,
   scope: SlotScope,
-  info: SessionMaybeProvideInfo | undefined,
+  rootBinding: StandardSourceBinding,
+  scopeBinding: StandardSourceBinding | undefined,
 ): {
   kit: InjectedProps
   standard: InjectedProps
   actions: object | undefined
 } {
-  const standard = standardProps(host, scope, info)
-  const kit: InjectedProps = { ...standard }
+  const standard = standardProps(scope, rootBinding, scopeBinding)
+  const kit: InjectedProps = { ...standard, renderFactorySlot: boundRenderFactorySlot(entry) }
   if (entry.locale !== undefined) {
     const face = host.locale
-    // 明确的装配失败：locale 属于 immediately 层基础设施，声明命名空间但没有安装接口
-    // 表示组合接线错误。
+    // Loud assembly failure: locale is immediately-tier infrastructure; a
+    // declared namespace with no installed face is a miswired composition.
     if (face === undefined) {
       throw new SlotAssemblyError(
         `entry declares locale namespace '${entry.locale}' but no locale face is installed (locale plugin missing from the composition?)`)
     }
     kit['t'] = localeSeat(face, entry.locale)
   }
-  const store = scope === 'session-maybe' && info?.sessionId === undefined
+  const scopedStoreBinding = scopeBinding?.key === undefined
     ? undefined
-    : host.storeOf(entry, info?.sessionId)
+    : scopeBinding as ScopedStandardSourceBinding
+  const store = host.storeOf(entry, scopedStoreBinding)
   if (store !== undefined) {
-    // 实例本身就是遵循 getSnapshot/subscribe 约定的可观察快照数据源；useStore 钩子
-    // 在这里绑定并按实例缓存。
+    // The instance IS an observable snapshot source (contract getSnapshot/
+    // subscribe); the useStore hook binds here, cached per instance.
     kit['useStore'] = observableHook(store)
     kit['actions'] = store.actions
   }
   if (entry.children !== undefined) {
     kit['renderSlot'] = boundRenderSlot(host, entry)
-    // renderSlotChain 使用相同声明真源；只有 children 包含 chain kind slot 的配置项
-    // 才会收到 chain 分发 seat。
+    // renderSlotChain rides the same declaration source: only entries whose
+    // children include a chain-kind slot receive the chain dispatch seat.
     if (Object.values(entry.children).some(spec => spec.kind === 'chain')) {
       kit['renderSlotChain'] = boundRenderSlotChain(host, entry)
     }
-    // SessionProvider 标准 seat：声明会话作用域子项的配置项负责渲染会话区域，因此
-    // 框架向其提供已自行接线的 provider。模块级组件可保持稳定引用，且不需要值导入。
-    if (Object.values(entry.children).some(spec => spec.scope === 'session')) {
-      kit['SessionProvider'] = SessionProvider
+    // The session owner supplies area semantics; the renderer only binds its
+    // adapter to the current generic scope source.
+    if (Object.values(entry.children).some(spec => spec.scope !== 'root')) {
+      const adapter = host.scope('session')
+      if (adapter === undefined) {
+        throw new SlotAssemblyError("entry declares a session child without an installed 'session' scope adapter")
+      }
+      kit['SessionProvider'] = scopeAreaProvider(adapter)
     }
   }
   return { kit, standard, actions: store?.actions }
 }
 
 /**
- * 一个已渲染配置项由标准工具包、缓存的配置项 inject、公共 slot inject 和所有方属性
- * 组成，冲突时所有方属性优先。各部分在渲染边界擦除类型；注册与 renderSlot seam
- * 已经证明其约定。
+ * One rendered entry: standard kit + cached entry inject + common slot inject
+ * + owner props (owner wins). The shares are erased at this render boundary;
+ * the registration and renderSlot seams already proved their contracts.
  */
 function ContextualEntry({
-  slotKey, Comp, kit, standard, injected, slotInjected, ownerProps, hookContext, hasHookContext,
+  slotKey, Comp, kit, standard, injected, slotInjected, ownerProps, hookContext, hasHookContext, children,
 }: {
   slotKey: string
   Comp: FC<InjectedProps>
@@ -438,6 +680,7 @@ function ContextualEntry({
   ownerProps: object
   hookContext: unknown
   hasHookContext: boolean
+  children?: ReactNode
 }) {
   const contextual = useMemo(
     () => {
@@ -448,7 +691,7 @@ function ContextualEntry({
     },
     [hasHookContext, hookContext, slotInjected.slotHookFactories, slotKey, standard],
   )
-  return <Comp {...kit} {...injected} {...slotInjected.props} {...contextual} {...ownerProps} />
+  return <Comp {...kit} {...injected} {...slotInjected.props} {...contextual} {...ownerProps}>{children}</Comp>
 }
 
 function renderEntry(
@@ -461,9 +704,11 @@ function renderEntry(
   ownerProps: object,
   hookContext: unknown,
   hasHookContext: boolean,
+  children: ReactNode | undefined,
 ): ReactNode {
+  // `children` is a hoc layer's inner content; other kinds pass undefined.
   if (slotInjected.slotHookFactories === undefined) {
-    return <Comp {...kit} {...injected} {...slotInjected.props} {...ownerProps} />
+    return <Comp {...kit} {...injected} {...slotInjected.props} {...ownerProps}>{children}</Comp>
   }
   return (
     <ContextualEntry
@@ -476,210 +721,717 @@ function renderEntry(
       ownerProps={ownerProps}
       hookContext={hookContext}
       hasHookContext={hasHookContext}
-    />
+    >
+      {children}
+    </ContextualEntry>
   )
 }
 
-function SessionEntry({ entry, ownerProps, info, slotKey, slotInjected, hookContext, hasHookContext }: {
+/** Props shared by the scope-specific Entry Components; `children` is a hoc layer's inner content. */
+interface EntryProps {
   entry: StoredEntry
   ownerProps: object
-  info: SessionProvideInfo
   slotKey: string
   slotInjected: BoundSlotInject
   hookContext: unknown
   hasHookContext: boolean
-}) {
-  const host = useHost()
-  const Comp = entry.component as FC<InjectedProps>
-  const { kit, standard, actions } = standardKit(host, entry, 'session', info)
-  const injected = cachedSessionInject(entry, info, actions)
-  return renderEntry(slotKey, Comp, kit, standard, injected, slotInjected, ownerProps, hookContext, hasHookContext)
+  children?: ReactNode
 }
 
-function SessionMaybeEntryBody({ entry, ownerProps, info, slotKey, slotInjected, hookContext, hasHookContext }: {
-  entry: StoredEntry
-  ownerProps: object
-  info: SessionMaybeProvideInfo
-  slotKey: string
-  slotInjected: BoundSlotInject
-  hookContext: unknown
-  hasHookContext: boolean
+function SessionEntry({ entry, ownerProps, binding, slotKey, slotInjected, hookContext, hasHookContext, children }: EntryProps & {
+  binding: StandardSourceBinding & { readonly key: string }
 }) {
   const host = useHost()
+  const rootBinding = useRootBinding()
   const Comp = entry.component as FC<InjectedProps>
-  const { kit, standard, actions } = standardKit(host, entry, 'session-maybe', info)
-  const injected = cachedSessionMaybeInject(entry, info, actions)
-  return renderEntry(slotKey, Comp, kit, standard, injected, slotInjected, ownerProps, hookContext, hasHookContext)
+  const { kit, standard, actions } = standardKit(host, entry, 'session', rootBinding, binding)
+  const injected = cachedSessionInject(entry, binding, actions)
+  return renderEntry(slotKey, Comp, kit, standard, injected, slotInjected, ownerProps, hookContext, hasHookContext, children)
+}
+
+function SessionMaybeEntryBody({
+  entry, ownerProps, binding, slotKey, slotInjected, hookContext, hasHookContext, children,
+}: EntryProps & { binding: StandardSourceBinding }) {
+  const host = useHost()
+  const rootBinding = useRootBinding()
+  const Comp = entry.component as FC<InjectedProps>
+  const { kit, standard, actions } = standardKit(host, entry, 'session-maybe', rootBinding, binding)
+  const injected = cachedSessionMaybeInject(entry, binding, actions)
+  return renderEntry(slotKey, Comp, kit, standard, injected, slotInjected, ownerProps, hookContext, hasHookContext, children)
 }
 
 /**
- * session-maybe 标识只支持接管，不存在永久保持标识模式。从无会话状态创建的
- * incarnation 会接管首个到达的会话：在 undefined → 首个 id 这次转换中标识保持
- * 不变，使空白 shell 的 DOM 在会话出现时继续存在。此后配置项与严格会话配置项行为
- * 完全相同：切换到不同会话会重新挂载，防止组件局部状态跨会话泄漏；退回无会话也会
- * 重新挂载为新的空白 incarnation，之后可以再次接管。
- *
- * 因此每会话组件局部状态会由结构保证清理。需要跨切换保留的状态必须位于会话绑定
- * 数据源，例如 machine、store 或 hooks；既有分层规则在此承担实际正确性责任。
+ * Session-maybe identity: adoption — the ONLY behavior (there is no
+ * hold-identity-forever mode). An incarnation born session-less ADOPTS the
+ * first session that arrives: identity holds across that one transition
+ * (undefined → first id), so a blank shell's DOM survives the moment a
+ * session appears. From then on the entry behaves exactly like a strict
+ * session entry: switching to a DIFFERENT session remounts (component-local
+ * state must not leak between sessions), and dropping back to no-session
+ * remounts into a fresh blank incarnation, which will adopt again.
+ * Component-local per-session state therefore clears by construction; state
+ * that must SURVIVE a switch belongs in session-bound sources (machine,
+ * store, hooks) — the existing layering rule, now load-bearing.
  */
-function SessionMaybeEntry({ entry, ownerProps, slotKey, slotInjected, hookContext, hasHookContext }: {
-  entry: StoredEntry
-  ownerProps: object
-  slotKey: string
-  slotInjected: BoundSlotInject
-  hookContext: unknown
-  hasHookContext: boolean
-}) {
-  const info = useSessionMaybeProvideInfo()
-  // 子项 key 是 incarnation 计数器，不是会话 id；接管必须在 undefined → 首个 id
-  // 期间保持 key 不变。记录位于这个稳定且无 key 的包装层，并使用渲染阶段 setState
-  // 形式。这是 React 允许的派生状态模式：同一组件渲染期间 setState 会在子项挂载前
-  // 额外渲染一次，保护条件保证过程收敛并兼容 StrictMode。
-  const [state, setState] = useState<MaybeIncarnation>(FIRST_INCARNATION)
-  let { adopted, epoch } = state
-  if (info.sessionId !== undefined && adopted === undefined) {
-    // 接管：epoch 不变，不重新挂载。
-    adopted = info.sessionId
-    setState({ adopted, epoch })
-  } else if (adopted !== undefined && info.sessionId !== undefined && info.sessionId !== adopted) {
-    // 接管后的会话切换：进入下一个 incarnation，创建时已完成接管。
-    adopted = info.sessionId
-    epoch += 1
-    setState({ adopted, epoch })
-  } else if (adopted !== undefined && info.sessionId === undefined) {
-    // 回到无会话：进入下一个空白 incarnation，之后可重新接管。
-    adopted = undefined
-    epoch += 1
-    setState({ adopted, epoch })
-  }
+function SessionMaybeEntry({ entry, ownerProps, slotKey, slotInjected, hookContext, hasHookContext, children }: EntryProps) {
+  const binding = useScopeBinding()
+  const epoch = useMaybeIncarnation(binding)
   return (
     <SessionMaybeEntryBody
       key={epoch}
       entry={entry}
       ownerProps={ownerProps}
-      info={info}
+      binding={binding}
       slotKey={slotKey}
       slotInjected={slotInjected}
       hookContext={hookContext}
       hasHookContext={hasHookContext}
-    />
+    >
+      {children}
+    </SessionMaybeEntryBody>
   )
 }
 
-/** 一个 session-maybe outlet 的接管记录，见 SessionMaybeEntry。 */
+/** Adoption bookkeeping of one session-maybe outlet (see SessionMaybeEntry). */
 interface MaybeIncarnation {
-  /** 本 incarnation 接管的会话；处于初始空白且尚未接管时为 undefined。 */
-  readonly adopted: string | undefined
-  /** incarnation 计数器，也是子项 key；仅在一个 incarnation 结束时递增。 */
+  /** Session generation this incarnation adopted; undefined while born blank and unadopted. */
+  readonly adopted: object | undefined
+  /** Incarnation counter — the child key; bumps exactly when an incarnation dies. */
   readonly epoch: number
 }
 
 const FIRST_INCARNATION: MaybeIncarnation = { adopted: undefined, epoch: 0 }
 
-function RootEntry({ entry, ownerProps, slotKey, slotInjected, hookContext, hasHookContext }: {
-  entry: StoredEntry
-  ownerProps: object
-  slotKey: string
-  slotInjected: BoundSlotInject
-  hookContext: unknown
-  hasHookContext: boolean
-}) {
-  const host = useHost()
-  const Comp = entry.component as FC<InjectedProps>
-  const { kit, standard, actions } = standardKit(host, entry, 'root', undefined)
-  const injected = cachedRootInject(entry, actions)
-  return renderEntry(slotKey, Comp, kit, standard, injected, slotInjected, ownerProps, hookContext, hasHookContext)
+function useMaybeIncarnation(binding: StandardSourceBinding): number {
+  const identity = binding.key === undefined
+    ? undefined
+    : (binding as ScopedStandardSourceBinding).ctx
+  // The child key is an incarnation counter, NOT the session id: adoption
+  // must keep the key constant across undefined → first id. Bookkeeping
+  // lives in this stable (unkeyed) wrapper via the render-phase setState
+  // form (React's sanctioned derived-state pattern: setState during render
+  // of the same component re-renders once before children mount, and the
+  // guard conditions make it convergent — StrictMode-safe).
+  const [state, setState] = useState<MaybeIncarnation>(FIRST_INCARNATION)
+  let { adopted, epoch } = state
+  if (identity !== undefined && adopted === undefined) {
+    // Adoption: same epoch — no remount.
+    adopted = identity
+    setState({ adopted, epoch })
+  } else if (adopted !== undefined && identity !== undefined && identity !== adopted) {
+    // Post-adoption session switch: next incarnation, born already adopted.
+    adopted = identity
+    epoch += 1
+    setState({ adopted, epoch })
+  } else if (adopted !== undefined && identity === undefined) {
+    // Back to no-session: next incarnation, born blank (adopts anew later).
+    adopted = undefined
+    epoch += 1
+    setState({ adopted, epoch })
+  }
+  return epoch
 }
 
-function StrictSessionEntry({ slotKey, entry, ownerProps, slotInjected, hookContext, hasHookContext, onEntryError }: {
-  slotKey: string
-  entry: StoredEntry
-  ownerProps: object
-  slotInjected: BoundSlotInject
-  hookContext: unknown
-  hasHookContext: boolean
+function RootEntry({ entry, ownerProps, slotKey, slotInjected, hookContext, hasHookContext, children }: EntryProps) {
+  const host = useHost()
+  const rootBinding = useRootBinding()
+  const Comp = entry.component as FC<InjectedProps>
+  const { kit, standard, actions } = standardKit(host, entry, 'root', rootBinding, undefined)
+  const injected = cachedRootInject(entry, actions)
+  return renderEntry(slotKey, Comp, kit, standard, injected, slotInjected, ownerProps, hookContext, hasHookContext, children)
+}
+
+interface FactoryOccurrenceValue {
+  readonly host: SlotRendererHost
+  readonly definition: StoredFactory
+  readonly selected: Readonly<Record<string, FC<InjectedProps>>>
+  readonly registrationKit: InjectedProps
+  readonly rootBinding: StandardSourceBinding
+  readonly caller: FactoryRenderOwner
+}
+
+const FactoryOccurrenceContext = createContext<FactoryOccurrenceValue | null>(null)
+const FactoryAncestryContext = createContext<ReadonlySet<string>>(new Set())
+const EMPTY_FACTORY_SELECTION: Readonly<Record<string, FC<InjectedProps>>> = {}
+
+function useFactorySlotRuntime(name: string, fallback: FC<InjectedProps>): FC<InjectedProps> {
+  const occurrence = useContext(FactoryOccurrenceContext)
+  if (occurrence === null) throw new SlotAssemblyError('useFactorySlot() called outside a Factory occurrence')
+  if (!occurrence.host.isFactoryLive(occurrence.definition)) {
+    throw new StaleAuthorizationError(`useFactorySlot('${name}') from a disposed Factory`)
+  }
+  const declared = occurrence.definition.slots?.[name]
+  if (declared === undefined) {
+    throw new SlotOwnershipError(`local slot '${name}' is not declared by factory '${occurrence.definition.name}'`)
+  }
+  const selected = occurrence.selected[name]
+  const Selected = selected ?? fallback
+  const usesFallback = selected === undefined
+  const { definition, host } = occurrence
+  const Anchor = declared.inline ? 'span' : 'div'
+  return useMemo(function bindFactoryLocalComponent() {
+    const localSlotKey = `${definition.name}:${name}`
+    return function BoundFactoryLocalComponent(localProps: InjectedProps): ReactNode {
+      const current = useContext(FactoryOccurrenceContext)
+      const localScopeBinding = useScopeBinding()
+      const localMaybeEpoch = useMaybeIncarnation(localScopeBinding)
+      if (!host.isFactoryLive(definition)) {
+        throw new StaleAuthorizationError(`local slot '${name}' from a disposed Factory`)
+      }
+      if (current === null || current.definition !== definition) {
+        throw new SlotOwnershipError(`local slot '${name}' rendered outside factory '${definition.name}'`)
+      }
+      if (declared.scope === 'session' && localScopeBinding.key === undefined) {
+        throw new SlotAssemblyError(
+          `strict session local slot '${name}' from factory '${definition.name}' rendered without a scope binding`)
+      }
+      const localOwner = usesFallback ? definition : current.caller
+      const localScopeIdentity = declared.scope === 'root'
+        ? 'root'
+        : declared.scope === 'session'
+          ? `session:${sessionGenerationKeyOf(localScopeBinding as ScopedStandardSourceBinding)}`
+          : `session-maybe:${localMaybeEpoch}`
+      const localStandard = standardProps(declared.scope, current.rootBinding, localScopeBinding)
+      const localRegistrationKit = {
+        ...current.registrationKit,
+        // The Factory authorizes its child slots; whoever supplied this local wrote what it passes to them.
+        ...factoryChildKit(host, definition, localOwner),
+        renderFactorySlot: boundRenderFactorySlot(localOwner),
+      }
+      assertNoPropOverlap(`factory '${definition.name}' local slot '${name}'`, localRegistrationKit, localStandard)
+      const provided = { ...localRegistrationKit, ...localStandard }
+      assertNoPropOverlap(`factory '${definition.name}' local slot '${name}'`, provided, localProps)
+      const content = (
+        <FactoryErrorBoundary
+          key={`${localSlotKey}:${localScopeIdentity}`}
+          name={localSlotKey}
+          anchor={Anchor}
+          onEntryError={(error) => { host.reportFactoryError(definition.name, localOwner, error) }}
+        >
+          <Selected {...provided} {...localProps} />
+        </FactoryErrorBoundary>
+      )
+      if (usesFallback) return content
+      return <Anchor data-plugin={localOwner.module ?? ''} data-slot-factory-children={localSlotKey} style={ANCHOR_STYLE}>{content}</Anchor>
+    }
+  }, [Anchor, Selected, declared.scope, definition, host, name, usesFallback])
+}
+
+function assertNoPropOverlap(owner: string, provided: InjectedProps, received: object): void {
+  for (const name of Object.keys(received)) {
+    if (Object.hasOwn(provided, name)) {
+      throw new SlotAssemblyError(`${owner} received duplicate prop '${name}'`)
+    }
+  }
+}
+
+function factoryKit(
+  host: SlotRendererHost,
+  definition: StoredFactory,
+  rootBinding: StandardSourceBinding,
+  scopeBinding: StandardSourceBinding | undefined,
+  occurrence: object,
+): { kit: InjectedProps; registrationKit: InjectedProps; actions: object | undefined } {
+  const standard = standardProps(definition.scope, rootBinding, scopeBinding)
+  const registrationKit: InjectedProps = { renderFactorySlot: boundRenderFactorySlot(definition) }
+  if (definition.locale !== undefined) {
+    const face = host.locale
+    if (face === undefined) {
+      throw new SlotAssemblyError(
+        `factory declares locale namespace '${definition.locale}' but no locale face is installed`)
+    }
+    registrationKit['t'] = localeSeat(face, definition.locale)
+  }
+  const scoped = scopeBinding?.key === undefined ? undefined : scopeBinding as ScopedStandardSourceBinding
+  const store = host.factoryStoreOf(definition, scoped, occurrence)
+  if (store !== undefined) {
+    registrationKit['useStore'] = observableHook(store)
+    registrationKit['actions'] = store.actions
+  }
+  const childKit = factoryChildKit(host, definition, definition)
+  if (childKit !== undefined) {
+    registrationKit['renderSlot'] = childKit.renderSlot
+    if (childKit.renderSlotChain !== undefined) registrationKit['renderSlotChain'] = childKit.renderSlotChain
+  }
+  if (definition.children !== undefined) {
+    if (Object.values(definition.children).some(spec => spec.scope !== 'root')) {
+      const sessionAdapter = host.scope('session')
+      if (sessionAdapter === undefined) {
+        throw new SlotAssemblyError("factory declares a session child without an installed 'session' scope adapter")
+      }
+      registrationKit['SessionProvider'] = scopeAreaProvider(sessionAdapter)
+    }
+  }
+  return { kit: { ...standard, ...registrationKit }, registrationKit, actions: store?.actions }
+}
+
+interface FactoryOccurrenceProps {
+  definition: StoredFactory
+  inputProps: object
+  selected: Readonly<Record<string, FC<InjectedProps>>>
+  caller: FactoryRenderOwner
+}
+
+function FactoryOccurrence({ definition, inputProps, selected, caller, binding, maybeEpoch }: FactoryOccurrenceProps & {
+  binding: StandardSourceBinding
+  maybeEpoch: number
+}) {
+  if (definition.scope === 'root') {
+    return <FactoryOccurrenceBody definition={definition} inputProps={inputProps} selected={selected} caller={caller} />
+  }
+  if (definition.scope === 'session') {
+    if (binding.key === undefined) {
+      throw new SlotAssemblyError(`strict session factory '${definition.name}' rendered without a scope binding`)
+    }
+    return (
+      <FactoryOccurrenceBody
+        key={sessionGenerationKeyOf(binding as ScopedStandardSourceBinding)}
+        definition={definition}
+        inputProps={inputProps}
+        selected={selected}
+        caller={caller}
+        scopeBinding={binding}
+      />
+    )
+  }
+  return (
+    <FactoryOccurrenceBody
+      key={maybeEpoch}
+      definition={definition}
+      inputProps={inputProps}
+      selected={selected}
+      caller={caller}
+      scopeBinding={binding}
+    />
+  )
+}
+
+function FactoryOccurrenceBody({
+  definition, inputProps, selected, caller, scopeBinding,
+}: FactoryOccurrenceProps & { scopeBinding?: StandardSourceBinding | undefined }) {
+  const host = useHost()
+  const rootBinding = useRootBinding()
+  const occurrence = useRef<object>({}).current
+  const localeRevision = useLocaleRevision(host.locale)
+  useEffect(
+    () => host.retainFactoryOccurrence(definition, occurrence),
+    [definition, host, occurrence],
+  )
+  const { kit, registrationKit, actions } = useMemo(
+    () => factoryKit(host, definition, rootBinding, scopeBinding, occurrence),
+    [definition, host, localeRevision, occurrence, rootBinding, scopeBinding],
+  )
+  const injected = useMemo(
+    () => runInject(definition, scopeBinding, actions),
+    [actions, definition, scopeBinding],
+  )
+  assertNoPropOverlap(`factory '${definition.name}' inject`, kit, injected)
+  const provided = { ...kit, ...injected, useFactorySlot: useFactorySlotRuntime }
+  assertNoPropOverlap(`factory '${definition.name}' occurrence`, provided, inputProps)
+  const context = useMemo<FactoryOccurrenceValue>(() => ({
+    host,
+    definition,
+    selected,
+    registrationKit: { ...registrationKit, ...injected },
+    rootBinding,
+    caller,
+  }), [caller, definition, host, injected, registrationKit, rootBinding, selected])
+  const Comp = definition.component as FC<InjectedProps>
+  return (
+    <FactoryOccurrenceContext.Provider value={context}>
+      <Comp {...provided} {...inputProps} />
+    </FactoryOccurrenceContext.Provider>
+  )
+}
+
+function FactoryOutlet({ name, inputProps, slots: selected = EMPTY_FACTORY_SELECTION, fallback, caller }: {
+  name: string
+  inputProps: object
+  slots?: Readonly<Record<string, FC<InjectedProps>>> | undefined
+  fallback?: ReactNode
+  caller: FactoryRenderOwner
+}) {
+  const host = useHost()
+  const ancestors = useContext(FactoryAncestryContext)
+  const binding = useScopeBinding()
+  const maybeEpoch = useMaybeIncarnation(binding)
+  const version = useSyncExternalStore(
+    listener => host.subscribeFactory(name, listener),
+    () => host.getFactoryVersion(name),
+  )
+  const definition = host.factoryOf(name)
+  const nextAncestors = useMemo(() => new Set(ancestors).add(name), [ancestors, name])
+  if (definition === undefined) return <>{fallback ?? null}</>
+  if (ancestors.has(name)) throw new SlotOwnershipError(`recursive render of factory '${name}'`)
+  for (const localName of Object.keys(selected)) {
+    if (definition.slots?.[localName] === undefined) {
+      throw new SlotOwnershipError(`local slot '${localName}' is not declared by factory '${name}'`)
+    }
+  }
+  const scopeIdentity = definition.scope === 'root'
+    ? 'root'
+    : definition.scope === 'session'
+      ? binding.key === undefined
+        ? 'session:absent'
+        : `session:${sessionGenerationKeyOf(binding as ScopedStandardSourceBinding)}`
+      : `session-maybe:${maybeEpoch}`
+  const Anchor = definition.inline ? 'span' : 'div'
+  return (
+    <Anchor data-plugin={definition.module ?? ''} data-slot-factory={name} style={ANCHOR_STYLE}>
+      <FactoryErrorBoundary
+        key={`${name}:${version}:${scopeIdentity}`}
+        name={name}
+        anchor={Anchor}
+        onEntryError={(error) => { host.reportFactoryError(name, definition, error) }}
+      >
+        <FactoryAncestryContext.Provider value={nextAncestors}>
+          <FactoryOccurrence
+            definition={definition}
+            inputProps={inputProps}
+            selected={selected}
+            caller={caller}
+            binding={binding}
+            maybeEpoch={maybeEpoch}
+          />
+        </FactoryAncestryContext.Provider>
+      </FactoryErrorBoundary>
+    </Anchor>
+  )
+}
+
+function StrictSessionEntry({
+  slotKey, anchor, crashed, entry, ownerProps, slotInjected, hookContext, hasHookContext, onEntryError, children,
+}: EntryProps & {
+  anchor: SlotAnchorTag
+  crashed?: ReactNode
   onEntryError: (error: unknown) => void
 }) {
-  const info = useSessionMaybeProvideInfo()
-  if (info.sessionId === undefined) return null
-  // 每会话重新挂载使用此 key；每配置项重新挂载使用外层元素的配置项标识 key，
-  // 即 outlet 的 guarded() 调用。
+  const binding = useScopeBinding()
+  if (binding.key === undefined) {
+    throw new SlotAssemblyError(`strict session slot '${slotKey}' rendered without a scope binding`)
+  }
+  const scopedBinding = binding as ScopedStandardSourceBinding
+  // Per-session remount rides this key; per-entry remount rides the outer
+  // element's entry-identity key (the outlet's guarded() call).
   return (
-    <SlotErrorBoundary slotKey={slotKey} key={info.sessionId} onEntryError={onEntryError}>
+    <SlotErrorBoundary
+      slotKey={slotKey}
+      anchor={anchor}
+      crashed={crashed}
+      key={sessionGenerationKeyOf(scopedBinding)}
+      onEntryError={onEntryError}
+    >
       <SessionEntry
         entry={entry}
         ownerProps={ownerProps}
-        info={info as SessionProvideInfo}
+        binding={scopedBinding}
         slotKey={slotKey}
         slotInjected={slotInjected}
         hookContext={hookContext}
         hasHookContext={hasHookContext}
-      />
+      >
+        {children}
+      </SessionEntry>
     </SlotErrorBoundary>
   )
 }
 
+/** Props of one hoc layer Component: the owner share and the content it wraps. */
+interface HocLayerProps {
+  owner: object
+  children: ReactNode
+}
+
+/** Render the content inside one hoc layer: the next inner layer, or the owner's content itself at the innermost layer. */
+type RenderHocInner = (owner: object, children: ReactNode) => ReactNode
+
+/** The innermost step: the owner's content unchanged, with no Component of its own. */
+const renderHocContent: RenderHocInner = (_owner, children) => children
+
 /**
- * 所有 outlet 包装层共享的锚点样式。`display:contents` 让包装层不参与布局，使
- * grid/flex 父级直接看到 slot 子项，因此锚点只提供可寻址接口。模块级常量保持稳定
- * 引用，使包装层无需比较 style 属性变化。
+ * Build one hoc layer Component. Scope, entry, and crash reporting are fixed
+ * here; a render passes only the owner share and the next inner layer. A
+ * crashed layer renders that inner content for the rest of that occurrence's
+ * mount and stays registered, so other occurrences keep it.
+ * @param host - registry host owning the ledger.
+ * @param slotKey - the hoc slot.
+ * @param spec - its live declaration.
+ * @param entry - the layer's registration.
+ * @param renderInner - renders the content inside this layer.
+ * @returns the layer Component.
+ */
+function hocLayer(
+  host: SlotRendererHost,
+  slotKey: string,
+  spec: SlotSpec<SlotEntryDef>,
+  entry: StoredEntry,
+  renderInner: RenderHocInner,
+): FC<HocLayerProps> {
+  const Anchor: SlotAnchorTag = spec.inline === true ? 'span' : 'div'
+  const slotInjected = cachedSlotInject(spec.inject)
+  const forwardChildren: RenderHocInner = (owner, children) => (
+    <HocContentBoundary>{renderInner(owner, children)}</HocContentBoundary>
+  )
+  // A layer's failure belongs to the occurrence it rendered; retiring it would strip every other occurrence too.
+  const onEntryError = (error: unknown): void => {
+    host.reportEntryError(slotKey, entry, error, { abdicate: false })
+  }
+  let Layer: FC<HocLayerProps>
+  switch (spec.scope) {
+    case 'session':
+      Layer = ({ owner, children }) => {
+        const inner = forwardChildren(owner, children)
+        return (
+          <StrictSessionEntry
+            slotKey={slotKey} anchor={Anchor} crashed={inner} onEntryError={onEntryError}
+            entry={entry} ownerProps={owner} slotInjected={slotInjected} hookContext={undefined} hasHookContext={false}
+          >
+            {inner}
+          </StrictSessionEntry>
+        )
+      }
+      break
+    case 'session-maybe':
+      Layer = ({ owner, children }) => {
+        const inner = forwardChildren(owner, children)
+        return (
+          <SlotErrorBoundary slotKey={slotKey} anchor={Anchor} crashed={inner} onEntryError={onEntryError}>
+            <SessionMaybeEntry
+              entry={entry} ownerProps={owner} slotKey={slotKey} slotInjected={slotInjected} hookContext={undefined} hasHookContext={false}
+            >
+              {inner}
+            </SessionMaybeEntry>
+          </SlotErrorBoundary>
+        )
+      }
+      break
+    case 'root':
+      Layer = ({ owner, children }) => {
+        const inner = forwardChildren(owner, children)
+        return (
+          <SlotErrorBoundary slotKey={slotKey} anchor={Anchor} crashed={inner} onEntryError={onEntryError}>
+            <RootEntry
+              entry={entry} ownerProps={owner} slotKey={slotKey} slotInjected={slotInjected} hookContext={undefined} hasHookContext={false}
+            >
+              {inner}
+            </RootEntry>
+          </SlotErrorBoundary>
+        )
+      }
+      break
+  }
+  return Layer
+}
+
+/**
+ * The layers one dispatch applies: wildcard layers plus layers registered for
+ * `entryKey`, an exact-key layer replacing the wildcard layer with its id.
+ * Winners arrive in ledger order (priority first), so the stable sort by
+ * `order` keeps priority, then registration order, within equal orders.
+ * @param winners - the slot's shadowing winners.
+ * @param entryKey - the dispatch key, or undefined for wildcard-only dispatch.
+ * @returns the layers, lowest `order` (outermost) first.
+ */
+function hocLayersFor(winners: readonly StoredEntry[], entryKey: string | undefined): readonly StoredEntry[] {
+  const exactIds = new Set<string | undefined>()
+  if (entryKey !== undefined) {
+    for (const entry of winners) if (entry.options.key === entryKey) exactIds.add(entry.options.id)
+  }
+  return winners
+    .filter(entry => entry.options.key === undefined ? !exactIds.has(entry.options.id) : entry.options.key === entryKey)
+    .sort((a, b) => (a.options.order ?? 0) - (b.options.order ?? 0))
+}
+
+/**
+ * Nest the given layers into one render function, first layer outermost.
+ * Each layer adds exactly one Component; with no layer the result renders the
+ * owner's content directly.
+ * @param host - registry host owning the ledger.
+ * @param slotKey - the hoc slot.
+ * @param spec - its live declaration.
+ * @param layers - the dispatch's layers, outermost first.
+ * @returns the composed render function; its layer Components are the layer set's identity.
+ */
+function composeHocLayers(
+  host: SlotRendererHost,
+  slotKey: string,
+  spec: SlotSpec<SlotEntryDef>,
+  layers: readonly StoredEntry[],
+): RenderHocInner {
+  const Anchor = spec.inline ? 'span' : 'div'
+  return layers.reduceRight<RenderHocInner>((renderInner, entry, index) => {
+    const Layer = hocLayer(host, slotKey, spec, entry, renderInner)
+    return (owner, children) => {
+      const body = <Layer owner={owner}>{children}</Layer>
+      return index === 0 ? body : <Anchor data-plugin={entry.module ?? ''} data-slot-children={slotKey} style={ANCHOR_STYLE}>{body}</Anchor>
+    }
+  }, renderHocContent)
+}
+
+/** One compiled layer chain for one dispatch key of one hoc declaration. */
+interface CompiledHoc {
+  /** Ledger version this chain was last validated against. */
+  version: number
+  /** The ordered layers the chain was composed from, compared by identity. */
+  readonly layers: readonly StoredEntry[]
+  /** The composed render function. */
+  readonly render: RenderHocInner
+}
+
+/** Dispatch chains by slot name; distinct slots can share the same spec object but have independent ledger versions. */
+type HocChainsBySlot = Map<string, Map<string | undefined, CompiledHoc>>
+
+/** Outlets of one named slot and dispatch key share layer Component identities without retaining replaced specs. */
+const hocChains = new WeakMap<SlotRendererHost, WeakMap<SlotSpec<SlotEntryDef>, HocChainsBySlot>>()
+
+/**
+ * Whether two layer lists hold the same entries in the same order.
+ * @param a - one list.
+ * @param b - the other list.
+ * @returns whether they are element-wise identical.
+ */
+function sameLayers(a: readonly StoredEntry[], b: readonly StoredEntry[]): boolean {
+  return a.length === b.length && a.every((entry, index) => entry === b[index])
+}
+
+/**
+ * The shared layer chain for one dispatch key: revalidated once per ledger
+ * version and recomposed only when this key's ordered layers change, so a
+ * registration for another key never remounts this key's content.
+ * @param host - registry host owning the ledger.
+ * @param slotKey - the hoc slot.
+ * @param spec - its live declaration.
+ * @param entryKey - the dispatch key, or undefined for wildcard-only dispatch.
+ * @returns the ordered layers and their shared render function.
+ */
+function hocChainFor(
+  host: SlotRendererHost,
+  slotKey: string,
+  spec: SlotSpec<SlotEntryDef>,
+  entryKey: string | undefined,
+): CompiledHoc {
+  let bySpec = hocChains.get(host)
+  if (bySpec === undefined) {
+    bySpec = new WeakMap()
+    hocChains.set(host, bySpec)
+  }
+  let bySlot = bySpec.get(spec)
+  if (bySlot === undefined) {
+    bySlot = new Map()
+    bySpec.set(spec, bySlot)
+  }
+  let chains = bySlot.get(slotKey)
+  if (chains === undefined) {
+    chains = new Map()
+    bySlot.set(slotKey, chains)
+  }
+  const version = host.getVersion(slotKey)
+  const cached = chains.get(entryKey)
+  if (cached !== undefined && cached.version === version) return cached
+  const layers = hocLayersFor(host.entriesOfSlot(slotKey), entryKey)
+  if (cached !== undefined && sameLayers(cached.layers, layers)) {
+    cached.version = version
+    return cached
+  }
+  const chain = { version, layers, render: layers.length === 0 ? renderHocContent : composeHocLayers(host, slotKey, spec, layers) }
+  chains.set(entryKey, chain)
+  return chain
+}
+
+/** Hoc dispatch over the shared per-key chain; the enclosing outlet re-renders on every ledger version. */
+function HocOutlet({ ownerProps, renderLayers, children }: {
+  ownerProps: object
+  renderLayers: RenderHocInner
+  children: ReactNode
+}) {
+  if (renderLayers === renderHocContent) return children
+  return <HocOutletBoundary>{renderLayers(ownerProps, children)}</HocOutletBoundary>
+}
+
+/**
+ * Anchor style shared by every outlet wrapper: `display:contents` keeps the
+ * wrapper out of layout (grid/flex parents see the slot's own children), so
+ * the anchor is purely addressable surface. Module-level constant — a stable
+ * reference so the wrapper never diffs its style prop.
  */
 const ANCHOR_STYLE = { display: 'contents' } as const
 
-function SlotOutlet({ slotKey, ownerProps, opts }: {
+function SlotOutlet({ slotKey, ownerProps, opts, declaredInline, moduleName }: {
   slotKey: string
   ownerProps: object
-  opts?: (RenderOpts & ChainRenderOpts) | undefined
+  opts?: OutletOpts | undefined
+  declaredInline: boolean
+  moduleName: string
 }) {
   const host = useHost()
-  // version 推进驱动重新读取 entries()；宿主按微任务批处理。
+  // Version tick drives entries() re-read; the host batches per microtask.
   useSyncExternalStore(
     fn => host.subscribe(slotKey, fn),
     () => host.getVersion(slotKey),
   )
-  // locale revision 推进：切换 locale 会重渲染每个 outlet，配置项主体再按新 revision
-  // 重新推导具有新标识的 `t` seat。
+  // Locale revision tick: a locale switch re-renders every outlet, and entry
+  // bodies re-derive their `t` seat at the new revision (fresh identity).
   useLocaleRevision(host.locale)
-  const sessionInfo = useSessionMaybeProvideInfo()
-  // 锚点约定：每个 slot 渲染位置都公开稳定的 `[data-slot="<key>"]` 包装层，作为
-  // 动态样式可寻址 seam 的目标；`display:contents` 使其不影响布局。包装层属于 outlet
-  // 而非分发结果，回退、崩溃界面和未声明空状态都在其中渲染，因此锚点不会随注册变动
-  // 忽隐忽现。
-  return (
-    <div data-slot={slotKey} style={ANCHOR_STYLE}>
-      {renderOutletContent(host, slotKey, ownerProps, opts, sessionInfo)}
-    </div>
-  )
+  const scopeBinding = useScopeBinding()
+  const spec = host.specOf(slotKey)
+  // Retained elements keep their declaration's anchor after unload, but never
+  // use that declaration to dispatch entries while the live spec is absent.
+  // Anchor contract: every slot render site exposes a stable
+  // `[data-slot="<key>"]` wrapper — the addressable seam dynamic styles
+  // target — and `display:contents` keeps it layout-neutral. The wrapper
+  // rides the outlet, not the dispatch outcome: fallback, crash-face, and
+  // undeclared-empty states all render inside it, so the anchor's presence
+  // never flickers with registration churn.
+  if (spec === undefined) {
+    const Anchor = declaredInline ? 'span' : 'div'
+    return <Anchor data-slot={slotKey} style={ANCHOR_STYLE} />
+  }
+  return renderOutletContent(host, slotKey, ownerProps, opts, scopeBinding, spec, moduleName)
 }
 
-/** outlet 锚点内部的 kind 分发，包括 single、keyed、list、chain、回退和崩溃界面。 */
+/** Kind dispatch behind the outlet anchor (single/keyed/list/chain/hoc, fallbacks, crash faces). */
 function renderOutletContent(
   host: SlotRendererHost,
   slotKey: string,
   ownerProps: object,
-  opts: (RenderOpts & ChainRenderOpts) | undefined,
-  sessionInfo: SessionMaybeProvideInfo,
+  opts: OutletOpts | undefined,
+  scopeBinding: StandardSourceBinding,
+  spec: SlotSpec<SlotEntryDef>,
+  moduleName: string,
 ): ReactNode {
-  const spec = host.specOf(slotKey)
-  // 未声明或已撤销声明的键渲染为空。声明配置项卸载时，slot 会回到未声明状态，但保留
-  // 元素可能仍已挂载；这是自然空状态，不是所有权失败。
-  if (!spec) return null
-  const strictSessionAbsent = spec.scope === 'session' && sessionInfo.sessionId === undefined
-  if (strictSessionAbsent && (spec.kind !== 'chain' || !opts?.overlay)) {
-    return <>{opts?.fallback ?? null}</>
+  const Anchor = spec.inline === true ? 'span' : 'div'
+  const outlet = (content: ReactNode, rootModule?: string) => (
+    <Anchor data-plugin={rootModule} data-slot={slotKey} style={ANCHOR_STYLE}>{content}</Anchor>
+  )
+  if (spec.kind === 'chain' && opts?.fallbackOnly === true) {
+    return outlet(renderChainResult(slotKey, null, opts, Anchor, moduleName), moduleName)
   }
-  // 缺少严格会话的 overlay chain 走普通空选举路径，使 Fragment/回退包装层结构在
-  // 会话到达前后保持一致。
-  const entries = strictSessionAbsent ? [] : host.entriesOf(slotKey)
+  if (spec.scope === 'session' && scopeBinding.key === undefined) {
+    throw new SlotAssemblyError(`strict session slot '${slotKey}' rendered without a scope binding`)
+  }
+  if (spec.kind === 'hoc') {
+    const { render, layers } = hocChainFor(host, slotKey, spec, opts?.entryKey)
+    const outer = layers[0]
+    const children = outer === undefined ? opts?.children
+      : <Anchor data-plugin={moduleName} data-slot-children={slotKey} style={ANCHOR_STYLE}>{opts?.children}</Anchor>
+    return outlet(
+      <HocOutlet ownerProps={ownerProps} renderLayers={render}>{children}</HocOutlet>,
+      outer === undefined ? moduleName : outer.module ?? '',
+    )
+  }
+  const entries = host.entriesOf(slotKey)
   const slotInjected = cachedSlotInject(spec.inject)
 
-  // 边界必须包装配置项元素，不能位于其内部。inject 工厂和工具包合成都在配置项主体
-  // 运行，失败必须落入每配置项回退，不能逃逸到上层树。
+  // The boundary must wrap the Entry ELEMENT, not live inside it: inject
+  // factories and kit synthesis run in the Entry body and must land in the
+  // per-entry fallback rather than escaping to the tree above.
   const guarded = (entry: StoredEntry, key?: string | number, owner: object = ownerProps) => {
     const hasHookContext = opts !== undefined && Object.hasOwn(opts, 'hookContext')
     const hookContext = opts?.hookContext
-    // 支持遮蔽的 kind 崩溃后退出，单元格回退到下一个存活项。chain 只报告而不退出，
-    // 因为选举备选项在 select 时解析；让已选中但崩溃的项退役会改变静态崩溃界面。
+    // Shadowing kinds abdicate on crash (the cell falls to its next
+    // survivor); chain reports without abdicating — election alternatives
+    // resolve at select time, and retiring a crashed elected entry would
+    // change the static crash face.
     const onEntryError = (error: unknown) => {
       host.reportEntryError(slotKey, entry, error, { abdicate: spec.kind !== 'chain' })
     }
@@ -687,6 +1439,7 @@ function renderOutletContent(
       ? (
         <StrictSessionEntry
           slotKey={slotKey}
+          anchor={Anchor}
           entry={entry}
           ownerProps={owner}
           slotInjected={slotInjected}
@@ -697,7 +1450,7 @@ function renderOutletContent(
         />
       )
       : (
-        <SlotErrorBoundary slotKey={slotKey} key={key} onEntryError={onEntryError}>
+        <SlotErrorBoundary slotKey={slotKey} anchor={Anchor} key={key} onEntryError={onEntryError}>
           {spec.scope === 'session-maybe'
             ? (
               <SessionMaybeEntry
@@ -722,69 +1475,60 @@ function renderOutletContent(
         </SlotErrorBoundary>
       )
   }
-  // 所有注册项都退出的单元格继续显示崩溃界面。遮蔽回退已耗尽存活项，这属于失败状态，
-  // 不是所有方的自然空回退。
-  const deadCell = () => <div data-slot-error={slotKey} />
+  // A cell whose every registration abdicated keeps the crash face: the
+  // shadowing collapse ran out of survivors, which is a failure state, not
+  // the owner's natural-empty fallback.
+  const deadCell = () => outlet(<Anchor data-plugin="" data-slot-error={slotKey} />)
 
   if (spec.kind === 'single') {
     const entry = host.entriesOfSlot(slotKey)[0]
-    if (!entry) return entries.length > 0 ? deadCell() : <>{opts?.fallback ?? null}</>
-    return guarded(entry, entryKeyOf(entry))
+    if (!entry) return entries.length > 0 ? deadCell() : outlet(opts?.fallback, moduleName)
+    return outlet(guarded(entry, entryKeyOf(entry)), entry.module ?? '')
   }
   if (spec.kind === 'keyed') {
     const entry = host.entriesOfSlot(slotKey).find(e => e.options.key === opts?.entryKey)
     if (!entry) {
       const occupied = entries.some(e => e.options.key === opts?.entryKey)
-      return occupied ? deadCell() : <>{opts?.fallback ?? null}</>
+      return occupied ? deadCell() : outlet(opts?.fallback, moduleName)
     }
-    return guarded(entry, entryKeyOf(entry))
+    return outlet(guarded(entry, entryKeyOf(entry)), entry.module ?? '')
   }
   if (spec.kind === 'chain') {
-    // 配置项从 ledger 到达时已按优先级排序；核心在 register 时排序，相同值保持注册
-    // 顺序。选择器是只依赖所有方属性的纯函数，属于 register 接口约定，因此每次渲染
-    // 都能执行无挂载副作用的路由：首个非 null 选举项负责渲染，拒绝项从不挂载。
+    // Entries arrive priority-sorted from the ledger (the core orders at
+    // register, ties keep registration sequence). Selectors are pure
+    // functions of the owner props (register-face contract), so the routing
+    // pass runs per render with zero mount side effects: the first non-null
+    // election renders, decliners never mount.
     let elected: ReactNode = null
+    let electedModule = moduleName
     for (const entry of entries) {
       let matched: unknown
       try {
-        // SlotCore register 已校验 chain 配置项始终携带 select。
+        // Chain entries always carry select (SlotCore register validation).
         matched = (entry.select as (owner: object) => unknown)(ownerProps)
       } catch (error) {
-        // 选择器抛错表示注册方违反约定，因为 select 必须为纯函数且对所有输入有定义。
-        // 但它运行时配置项的 SlotErrorBoundary 尚不存在；若不隔离会使整个所有方区域
-        // 黑屏。因此将其降级为拒绝：chain 和回退保持可用，并像配置项崩溃一样报告违约。
+        // A throwing selector is a registrant contract breach (select MUST be
+        // pure and total), but it runs before the entry's SlotErrorBoundary
+        // exists — uncontained it would black out the whole owner region. So
+        // it degrades to a decline: the chain and the fallback stay intact,
+        // and the breach is reported like a crashed entry.
         console.error(
           `chain selector crashed in '${slotKey}' (${entry.registrant ?? 'unknown registrant'}), treating as declined:`,
           error)
         continue
       }
       if (matched !== null) {
+        electedModule = entry.module ?? ''
         elected = guarded(entry, entryKeyOf(entry), { ...ownerProps, matched })
         break
       }
     }
-    if (opts?.overlay) {
-      // overlay chain（ChainRenderOpts.overlay）在选举期间继续挂载回退内容。隐藏时
-      // 使用内联 display:none，优先于作者 CSS；显示时使用 display:contents，使包装层
-      // 永不影响所有方布局。包装层树位置恒定，因此 React 会进行协调而非重新挂载，
-      // 回退状态可跨接管保留。
-      return (
-        <>
-          <div
-            data-chain-overlay-fallback={slotKey}
-            style={{ display: elected === null ? 'contents' : 'none' }}
-          >
-            {opts.fallback ?? null}
-          </div>
-          {elected}
-        </>
-      )
-    }
-    return elected ?? <>{opts?.fallback ?? null}</>
+    return outlet(renderChainResult(slotKey, elected, opts, Anchor, moduleName), electedModule)
   }
-  // list 中每个 id 单元格对应一行：显示单元格的遮蔽胜出项；所有项都退出后显示崩溃
-  // 界面，耗尽单元格不得静默丢行。行顺序以注册顺序为基础，再按显式 order 细分，
-  // 并可选按 id 筛选，与引入遮蔽前一致。
+  // list: one row per id cell — the cell's shadowing winner, or the crash
+  // face once every entry of the cell abdicated (a dry cell must not
+  // silently drop its row). Row sequence: registration order refined by
+  // explicit order, optional id filter, as before shadowing existed.
   const winners = host.entriesOfSlot(slotKey)
   const rows: { entry: StoredEntry | undefined; id: string | undefined; order: number }[] = winners.map(entry => ({
     entry,
@@ -795,24 +1539,51 @@ function renderOutletContent(
   for (const entry of entries) {
     if (rowIds.has(entry.options.id)) continue
     rowIds.add(entry.options.id)
-    // 耗尽单元格按单元格头声明的 order 固定其行位置。
+    // Dry cells anchor their row at the cell head's declared order.
     rows.push({ entry: undefined, id: entry.options.id, order: entry.options.order ?? 0 })
   }
   let list = [...rows].sort((a, b) => a.order - b.order)
   if (opts?.only !== undefined) list = list.filter(item => item.id === opts.only)
-  if (list.length === 0) return <>{opts?.fallback ?? null}</>
-  // 胜出行按配置项标识设置 key，见 entryKeyOf；耗尽单元格行按 id 设置 key。互斥前缀
-  // 防止两个命名空间冲突。
-  return (
+  if (list.length === 0) return outlet(opts?.fallback, moduleName)
+  // Winner rows key by entry identity (see entryKeyOf); dry-cell rows key by
+  // id — the disjoint prefixes keep the two namespaces from colliding.
+  return outlet(
     <>
       {list.map((item, i) => item.entry !== undefined
-        ? guarded(item.entry, `e${entryKeyOf(item.entry)}`)
-        : <div data-slot-error={slotKey} key={`x${item.id ?? i}`} />)}
+        ? (
+          <Anchor data-plugin={item.entry.module ?? ''} data-slot-item="" style={ANCHOR_STYLE} key={`e${entryKeyOf(item.entry)}`}>
+            {guarded(item.entry)}
+          </Anchor>
+        )
+        : <Anchor data-plugin="" data-slot-error={slotKey} key={`x${item.id ?? i}`} />)}
+    </>,
+  )
+}
+
+/** Render a chain election while preserving the overlay fallback's tree position. */
+function renderChainResult(
+  slotKey: string,
+  elected: ReactNode,
+  opts: (RenderOpts & ChainRenderOpts) | undefined,
+  Anchor: SlotAnchorTag,
+  moduleName: string,
+): ReactNode {
+  if (!opts?.overlay) return elected ?? <>{opts?.fallback ?? null}</>
+  return (
+    <>
+      <Anchor
+        data-plugin={moduleName}
+        data-chain-overlay-fallback={slotKey}
+        style={{ display: elected === null ? 'contents' : 'none' }}
+      >
+        {opts.fallback ?? null}
+      </Anchor>
+      {elected}
     </>
   )
 }
 
-/** 根 outlet：shell 唯一的 ctx 级渲染入口。未注册的 `root` 表示启动顺序失败，绝不静默留白。 */
+/** Root outlet: the shell's single ctx-level render entry — an unregistered 'root' is a boot-order failure, never a silent blank. */
 function RootOutlet({ ownerProps }: { ownerProps: object }) {
   const host = useHost()
   useSyncExternalStore(
@@ -822,15 +1593,16 @@ function RootOutlet({ ownerProps }: { ownerProps: object }) {
   useLocaleRevision(host.locale)
   const entry = host.entriesOfSlot('root')[0]
   if (!entry) {
-    // 注册项存在但全部退出，说明遮蔽回退已经耗尽，因此用崩溃界面替换树。“已注册但
-    // 损坏”属于崩溃，不是下方的启动顺序装配失败。
-    if (host.entriesOf('root').length > 0) return <div data-slot-error="root" />
+    // Registrations exist but every one abdicated: the shadowing collapse ran
+    // dry, so the crash face replaces the tree (registered-but-broken is a
+    // crash, not the boot-order assembly failure below).
+    if (host.entriesOf('root').length > 0) return <div data-plugin="" data-slot-error="root" />
     throw new SlotAssemblyError("renderSlot('root') before any 'root' registration (boot order)")
   }
-  // 与 SlotOutlet 使用相同锚点约定：`root` 与其他 slot 相同，display:contents 使
-  // 包装层不参与 shell 布局。
+  // Same anchor contract as SlotOutlet: 'root' is a slot like any other, and
+  // display:contents keeps the wrapper out of the shell's layout.
   return (
-    <div data-slot="root" style={ANCHOR_STYLE}>
+    <div data-plugin={entry.module ?? ''} data-slot="root" style={ANCHOR_STYLE}>
       <SlotErrorBoundary
         slotKey="root"
         key={entryKeyOf(entry)}
@@ -850,19 +1622,21 @@ function RootOutlet({ ownerProps }: { ownerProps: object }) {
 }
 
 /**
- * 创建由 shell 安装到 runtime SlotRegistry 的渲染器。启动时调用
- * ctx.slots.install(createSlotRenderer())；服务所有 install/renderSlot 约定，
- * 并负责重复安装或尚未安装时抛错。
- * @returns 渲染器。
+ * Build the renderer installed into the `ui-renderer` SlotRegistry
+ * (ctx.slots.install(createSlotRenderer()) at boot; the service owns the
+ * install/renderSlot contract and the double-install/not-installed throws).
+ * @returns the renderer.
  */
 export function createSlotRenderer(): SlotRenderer {
   return {
     renderRoot(host, ownerProps) {
       return (
         <HostContext.Provider value={host}>
-          <SessionMaybeProvider>
-            <RootOutlet ownerProps={ownerProps} />
-          </SessionMaybeProvider>
+          <RootStandardProvider>
+            <ScopeProvider scope="session-maybe">
+              <RootOutlet ownerProps={ownerProps} />
+            </ScopeProvider>
+          </RootStandardProvider>
         </HostContext.Provider>
       )
     },

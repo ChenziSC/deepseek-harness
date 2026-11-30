@@ -1,22 +1,30 @@
-/** 实例级原生图片转换并发限制。 */
+/** Instance-owned concurrency bound for native image transformations. */
 
 /**
- * 异步图片压缩的 FIFO 限流器。队列归 AttachmentStore 实例所有，因此不同部署的
- * 并发配置不会通过全局状态相互干扰。
+ * Preserve Error rejections and normalize non-Error native binding values.
+ * @param reason - rejection reason returned by a compression task.
+ * @returns an Error suitable for promise rejection.
  */
+export function compressionFailure(reason: unknown): Error {
+  return reason instanceof Error
+    ? reason
+    : new Error('Image compression task rejected with a non-Error value.', { cause: reason })
+}
+
+/** FIFO limiter for asynchronous compression work. */
 export class CompressionLimiter {
   private active = 0
   private readonly waiting: Array<() => void> = []
 
   /**
-   * @param concurrency - 同时执行的任务数上限，必须为正数。
+   * @param concurrency - positive maximum number of active tasks.
    */
   constructor(readonly concurrency: number) {}
 
   /**
-   * 获得实例槽位后执行一项任务。不论任务成功或失败，都会释放槽位并唤醒队首。
-   * @param task - 直到 settle 前一直占用一个槽位的压缩操作。
-   * @returns 任务结果。
+   * Run one task after an instance slot becomes available.
+   * @param task - compression operation occupying one slot until settlement.
+   * @returns the task result.
    */
   run<T>(task: () => Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
@@ -33,9 +41,7 @@ export class CompressionLimiter {
           },
           (error: unknown) => {
             release()
-            reject(error instanceof Error
-              ? error
-              : new Error('Image compression task rejected with a non-Error value.', { cause: error }))
+            reject(compressionFailure(error))
           },
         )
       }

@@ -1,9 +1,11 @@
 /**
  * The durable subagent-child descriptor: the versioned, model-hidden
  * `subagent/descriptor` session event that identifies every session-backed
- * subagent and records whether it is one-shot or continuable. Continuable
- * descriptors additionally preserve the declared composition required for
- * cold resume. Providers append it turn-enclosed in the child's initial turn.
+ * subagent, including historical one-shot records. The manager appends each
+ * continuable child's descriptor during unpublished setup. Current records
+ * contain identity fields; model choices belong to the child's own
+ * `model/selection` events. Historical continuable records may also carry an
+ * initial route, persona, and tool restriction that cold resume reapplies.
  *
  * The descriptor deliberately snapshots explicit fields rather than the
  * merge-extensible `AgentOptions` object: an unrelated extension value cannot
@@ -14,24 +16,23 @@
  * to one activation's result contract rather than durable child composition.
  * Per-activation knobs such as `maxTokens` are omitted for the same reason as
  * `outputSchema`: they budget one activation. Cold resume requires the exact
- * live parent for authorization but reconstructs child options only from the
- * durable descriptor, so it neither restores the prior budget nor inherits
- * the parent's current one; the resumed route's defaults apply instead.
+ * live subagent tree root for authorization. It neither restores the prior budget
+ * nor inherits the parent's current one; the resumed route's defaults apply instead.
  *
  * @module @deepseek-ai/dsh-subagent/descriptor
  */
 
-import { snapshotJsonValue } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { ToolRestriction } from '@deepseek-ai/dsh-tools'
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     /**
      * Durable identity and lifecycle mode of a session-backed subagent child,
-     * appended once by the establishing provider inside the child's initial
-     * turn, before its first request. Continuable records also carry their
-     * resumable composition. Log-only: it carries no `surfaceOp`, never enters
+     * appended once when the child is established, before its first
+     * request. Historical continuable records may also carry their initial
+     * composition. Log-only: it carries no `surfaceOp`, never enters
      * model history, and survives compaction.
      */
     'subagent/descriptor': SubagentDescriptorData
@@ -44,7 +45,7 @@ declare module '@deepseek-ai/dsh-session/types' {
  * Supporting another composition input is a deliberate version change, never
  * an implicit extra field.
  */
-export const SUBAGENT_DESCRIPTOR_VERSION = 2
+export const SUBAGENT_DESCRIPTOR_VERSION = 3
 
 /** Fields shared by every supported `subagent/descriptor` payload. */
 interface SubagentDescriptorBase {
@@ -67,7 +68,11 @@ export interface OneShotSubagentDescriptorData extends SubagentDescriptorBase {
   readonly label?: string
 }
 
-/** A session-backed subagent whose declared composition supports cold resume. */
+/**
+ * A session-backed subagent that supports cold resume. Current writers record
+ * only the identity fields; the optional composition fields come from
+ * historical records and are reapplied on resume.
+ */
 export interface ContinuableSubagentDescriptorData extends SubagentDescriptorBase {
   readonly mode: 'continuable'
   /** The initial delegation's short `description`, used for durable enumeration. */
@@ -76,6 +81,8 @@ export interface ContinuableSubagentDescriptorData extends SubagentDescriptorBas
   readonly agentProvider?: string
   /** Resolved child `agentOptions.model`, when one was declared. */
   readonly agentModel?: string
+  /** Resolved child `agentOptions.reasoningEffort`, when one was declared. */
+  readonly agentReasoningEffort?: ReasoningEffortId
   /** Per-child persona that shadows the deployment persona on resume. */
   readonly persona?: string
   /** Child tool scoping reapplied on resume. */
@@ -87,40 +94,8 @@ export type SubagentDescriptorData =
   | OneShotSubagentDescriptorData
   | ContinuableSubagentDescriptorData
 
-/** Fields shared by descriptor snapshot inputs. */
-interface SubagentDescriptorInputBase {
-  /** Whether the child is a terminal one-shot run or a resumable conversation. */
-  readonly mode: 'one-shot' | 'continuable'
-  /** The `ctx.subagents` provider name that will establish the child. */
-  readonly provider: string
-}
-
-/** Input for a one-shot child's durable identity. */
-export interface OneShotSubagentDescriptorInput extends SubagentDescriptorInputBase {
-  readonly mode: 'one-shot'
-  /** Optional initial delegation `description` used as the durable creation label. */
-  readonly label?: string
-}
-
-/** Input for a continuable child's durable identity and resumable composition. */
-export interface ContinuableSubagentDescriptorInput extends SubagentDescriptorInputBase {
-  readonly mode: 'continuable'
-  /** Initial delegation `description` used for durable enumeration. */
-  readonly label: string
-  /** Requested child `agentOptions.provider`. */
-  readonly agentProvider?: string
-  /** Requested child `agentOptions.model`. */
-  readonly agentModel?: string
-  /** Requested per-child persona. */
-  readonly persona?: string
-  /** Requested child tool scoping. */
-  readonly toolFilter?: ToolRestriction
-}
-
-/** Inputs {@link snapshotSubagentDescriptor} validates and detaches. */
-export type SubagentDescriptorInput =
-  | OneShotSubagentDescriptorInput
-  | ContinuableSubagentDescriptorInput
+/** Continuable identity fields before the writer stamps their format version. */
+export type ContinuableSubagentDescriptorInput = Pick<ContinuableSubagentDescriptorData, 'mode' | 'provider' | 'label'>
 
 const DESCRIPTOR_BASE_KEYS = [
   'version',
@@ -133,6 +108,7 @@ const CONTINUABLE_DESCRIPTOR_KEYS = new Set([
   ...DESCRIPTOR_BASE_KEYS,
   'agentProvider',
   'agentModel',
+  'agentReasoningEffort',
   'persona',
   'toolFilter',
 ])
@@ -231,6 +207,7 @@ function parseSubagentDescriptor(value: unknown): SubagentDescriptorData | undef
   }
   const agentProvider = optionalString(value, 'agentProvider')
   const agentModel = optionalString(value, 'agentModel')
+  const agentReasoningEffort = optionalString(value, 'agentReasoningEffort') as ReasoningEffortId | undefined
   const persona = optionalString(value, 'persona')
   const toolFilter = Object.hasOwn(value, 'toolFilter')
     ? parseToolFilter(value['toolFilter'])
@@ -242,55 +219,26 @@ function parseSubagentDescriptor(value: unknown): SubagentDescriptorData | undef
     label,
     ...agentProvider !== undefined ? { agentProvider } : {},
     ...agentModel !== undefined ? { agentModel } : {},
+    ...agentReasoningEffort !== undefined ? { agentReasoningEffort } : {},
     ...persona !== undefined ? { persona } : {},
     ...toolFilter !== undefined ? { toolFilter } : {},
   }
 }
 
 /**
- * Validate and detach descriptor inputs into the durable payload, before any
- * Task or provider work begins — the same detached lossless-JSON boundary the
- * session log itself enforces, applied early so a synchronous validation
- * failure rejects the tool call without creating a Task.
- * @param input - the caller-collected composition fields.
- * @returns the versioned, detached descriptor payload.
- * @throws when a field is not losslessly JSON-serializable.
- */
-export function snapshotSubagentDescriptor(
-  input: OneShotSubagentDescriptorInput,
-): OneShotSubagentDescriptorData
-/**
- * Validate and detach a continuable descriptor input.
- * @param input - the caller-collected continuable composition fields.
- * @returns the versioned, detached continuable descriptor payload.
- * @throws when a field is not losslessly JSON-serializable.
+ * Build the current continuable child identity record.
+ * @param input - the caller-collected continuable identity fields.
+ * @returns the versioned continuable descriptor payload.
  */
 export function snapshotSubagentDescriptor(
   input: ContinuableSubagentDescriptorInput,
-): ContinuableSubagentDescriptorData
-export function snapshotSubagentDescriptor(input: SubagentDescriptorInput): SubagentDescriptorData {
-  const candidate: SubagentDescriptorData = input.mode === 'one-shot'
-    ? {
-      version: SUBAGENT_DESCRIPTOR_VERSION,
-      mode: input.mode,
-      provider: input.provider,
-      ...input.label !== undefined ? { label: input.label } : {},
-    }
-    : {
-      version: SUBAGENT_DESCRIPTOR_VERSION,
-      mode: input.mode,
-      provider: input.provider,
-      label: input.label,
-      ...input.agentProvider !== undefined ? { agentProvider: input.agentProvider } : {},
-      ...input.agentModel !== undefined ? { agentModel: input.agentModel } : {},
-      ...input.persona !== undefined ? { persona: input.persona } : {},
-      ...input.toolFilter !== undefined ? { toolFilter: input.toolFilter } : {},
-    }
-  const snapshot = snapshotJsonValue(candidate)
-  if (snapshot === undefined) {
-    throw new Error('subagent descriptor is not losslessly JSON-serializable')
+): ContinuableSubagentDescriptorData {
+  return {
+    version: SUBAGENT_DESCRIPTOR_VERSION,
+    mode: input.mode,
+    provider: input.provider,
+    label: input.label,
   }
-  return snapshot
 }
 
 /**

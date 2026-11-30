@@ -1,124 +1,217 @@
 /**
- * 客户端模块系统：Node 内部 ESM Loader 的浏览器端对应实现，采用延迟 CJS 表。
- * vendored cordis Loader 通过其 `internal` 约定使用本对象（唯一调用链为
- * `EntryTree.import` → `internal.import`），因此条目治理（fiber 生命周期、等待
- * inject、update/refresh）仍完全由 vendored 侧负责，本包只负责代码到达。
+ * Client module system: the browser peer of Node's internal ESM loader, built
+ * as a lazy CJS table. The vendored cordis Loader consumes this object
+ * through its `internal` contract (the only call site is `EntryTree.import` →
+ * `internal.import`), which keeps entry governance (fiber lifecycle, inject
+ * waiting, update/refresh) entirely on the vendored side while this package
+ * owns code arrival.
  *
- * 延迟 CJS 模型中，执行插件 bundle 只会注册其 factory
- * (`window.__ModuleLoader__.load({id, factory})`)；模块体的一切副作用（包括注入
- * CSS）都位于 factory 闭包内，在实例化而非 script 执行时发生。首次
- * import/require 时执行 factory(require) → exports，并把结果缓存在
- * {@link ClientModuleLoader.loadCache}。若 factory require 了另一个已注册但未实例化
- * 的模块，则递归实例化，因此已注册 factory 之间不需要另行编排实例化顺序；但同步
- * require 无法等待尚未到达的 factory，所以 Host 仍须按 `external` 模块图先发送提供方。
+ * Lazy CJS model: executing a plugin bundle only REGISTERS its
+ * factory and deferred metadata producer. JavaScript module body side effects
+ * run at materialization, not registration; metadata remains opaque to the loader. Materialization
+ * (factory(require) → exports) happens on first import/require and is
+ * memoized in {@link ClientModuleLoader.loadCache}; a factory that requires
+ * another registered-but-unmaterialized module materializes it recursively,
+ * so load order needs no external sequencing.
  *
- * import 的解析分支顺序为：seed word → shell 实例；缓存记录 → exports；图条目 →
- * 注册依赖 factory 和自身 factory；已注册 factory → 实例化；其余情况明确抛错。
- * 这是构建期 bundle 纯度检查在运行时的对应保护。交给 factory 的同步 `require`
- * 遵循同一顺序，但没有异步加载分支，因此被请求的动态包必须在消费者实例化前注册。
+ * Resolution branch order (import): memoized
+ * record → exports; graph row → register its dependency factories and own
+ * factory; registered factory → materialize; anything else → throw (loud —
+ * the runtime mirror of the build-time bundle purity gate).
+ * The synchronous `require` handed to factories walks the same order minus
+ * the load branch. Loading is async, so a requested dynamic package must have
+ * registered its factory before a consumer materializes; likewise a
+ * `./client.<name>.js` request answers only a registered chunk of the same
+ * package, which the registration `deps` of its requester bring in first.
  *
- * 本文件是不含 Node 导入、可在浏览器使用的约定层：定义 `__DSH_BOOT__` 传输类型、
- * 启动清单解析器以及 {@link ClientModuleSystem} 的接口。包根入口则是组装传输数据的
- * Host 端服务。
+ * This file is the browser-safe contract face (zero node imports): the
+ * `__DSH_BOOT__` wire types, the boot-manifest parser, and the boundaries around
+ * {@link ClientModuleSystem}. The package root is the host-side service that
+ * composes the wire.
  */
 
+import type { SyncedConfigValues } from '@deepseek-ai/dsh-client-config/types'
 import type {} from '@deepseek-ai/cordis'
+import type {
+  DshClientManifest, ClientModuleMetaFactory,
+  DshClientModuleManifest,
+} from '@deepseek-ai/dsh-package-manifest'
+import type { ScriptRealm, ScriptRealmRegistryHost } from '@deepseek-ai/dsh-client-script-realm/client'
+export type { ClientAsyncRequireOptions, ClientBundleRequire } from '@deepseek-ai/dsh-package-manifest'
+import type { ClientEntries } from './entries.ts'
 import type { ClientModuleSystem } from './system.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    /** Web shell 启动时构建的客户端模块系统，由 `./client` 包装插件提供。 */
+    /** The client module system the web shell builds at boot (provided by the `./client` wrapper plugin). */
     modules: ClientModuleLoader
   }
 }
 
-// 中文：这是 Host 推送的客户端图条目；immediately 控制第一阶段预取，inject 仅供
-// 展示，权威服务依赖边仍来自各包的 dsh.client 声明。external 是模块图依赖，因
-// require 同步而约束代码到达顺序。英文 JSDoc 与类型等价文档同步。
+/** Unstable per-package test modes: a dedicated Script Realm, scoped stylesheets, or both. */
+export type ClientIsolation = 'script' | 'style' | 'scriptandstyle'
+
+/** Script placement and stylesheet scoping selected for a package. */
+export interface ClientIsolationFlags {
+  readonly script: boolean
+  readonly style: boolean
+}
+
+/** Isolation of modules supplied by the shell or registered without a graph row. */
+export const NO_ISOLATION = Object.freeze({ script: false, style: false })
+const ISOLATION_FLAGS: Record<ClientIsolation, ClientIsolationFlags> = {
+  script: Object.freeze({ script: true, style: false }),
+  style: Object.freeze({ script: false, style: true }),
+  scriptandstyle: Object.freeze({ script: true, style: true }),
+}
+
+/**
+ * Recognize an explicit mode in a Loader entry, boot graph or development overlay.
+ * @param value - Unvalidated mode.
+ * @returns Whether the value names a Client isolation mode.
+ */
+export function isClientIsolation(value: unknown): value is ClientIsolation {
+  return typeof value === 'string' && Object.hasOwn(ISOLATION_FLAGS, value)
+}
+
+/**
+ * Decode the isolation mode in a Loader entry or a boot graph row.
+ * @param subject - Diagnostic prefix naming the entry or wire row.
+ * @param field - Field name as it appears in the diagnostic.
+ * @param value - Raw field value; `undefined` and `null` mean no isolation.
+ * @returns Read-only script and style flags; both are false for an absent mode.
+ * @throws {Error} when the value is present but is not a {@link ClientIsolation}.
+ */
+export function parseClientIsolation(subject: string, field: string, value: unknown): ClientIsolationFlags {
+  if (value === undefined || value === null) return NO_ISOLATION
+  if (!isClientIsolation(value)) {
+    throw new Error(`client-modules: ${subject} ${field} must be "script", "style", or "scriptandstyle", received ${JSON.stringify(value)}`)
+  }
+  return ISOLATION_FLAGS[value]
+}
+
 /**
  * One composed client entry pushed by the host (a graph row). Wire
  * single source: the host node half (package root) produces this same shape.
- * `immediately` marks stage-one prefetch; `inject` is informational graph
- * metadata (the authoritative edges live in each package's `dsh.client`
- * declaration and reach fibers through entry creation). `external` carries
- * module-graph edges: unlike `inject`, they constrain code arrival because
- * `require` is synchronous (see {@link WebBootGraph.entries}).
+ * `immediately` marks stage-one prefetch. `inject` names package rows whose
+ * factories must arrive before this row materializes, while Cordis separately
+ * uses the same package edges to compose entries. `external` carries exact
+ * non-inject module requests (see {@link WebBootGraph.entries}).
  */
 export interface WebBootEntry {
-  // 中文：条目名等于包名。
   /** Entry name == package name. */
   id: string
-  // 中文：bundle 获取端点。
-  /** Bundle endpoint, '/plugins/<id>/client.js?rev=<rev>'. */
+  /**
+   * Revisioned single-resource combo reference used by HMR. It is relative to
+   * the document, so the browser resolves it under whatever mount served the page.
+   */
   url: string
-  // 中文：bundle 内容哈希，用于缓存失效和一致性判断。
-  /** Bundle content hash (cache-busting consistency anchor). */
+  /** Opaque plugin-artifact revision used for HMR cache busting. */
   rev: string
-  // 中文：仅供预检展示和 HMR 差异比较的包名服务依赖边。
-  /** Package-name dependency edges, informational (preflight display / HMR diffing). */
+  /** Package-name dependency edges used for factory arrival and plugin composition. */
   inject?: string[]
-  // 中文：第一阶段预取标记，用于提前加载 script 并注册 factory。
   /** Stage-one prefetch mark: load the script for factory registration during module-face boot. */
   immediately?: boolean
-  // 中文：本行请求的非基线模块；没有请求时省略。
   /** Non-baseline module specifiers this row requests; omitted when it requests none. */
   external?: string[]
+  /** Browser-synced values of the plugin's top-level volatile Config fields, secrets removed; omitted when it has none. */
+  config?: SyncedConfigValues
+  /** Unstable isolation switch copied from the row's Loader entry; omitted when the package is not isolated. */
+  isolation?: ClientIsolation
 }
 
-// 中文：这是 Host 通过 `window.__DSH_BOOT__` 注入的完整客户端条目图。
+/** Initial scheduling phase for one revisioned combo script. */
+export type WebBootBatchPhase = 'bootstrap' | 'application'
+
+/** One initial combo script; a scheduling phase may span several descriptors. */
+export interface WebBootBatch {
+  /** Parser-blocking bootstrap or preloaded application scheduling. */
+  phase: WebBootBatchPhase
+  /** Content-addressed combo script reference, document-relative like {@link WebBootEntry.url}. */
+  url: string
+  /** Revision derived from the ordered entry revisions. */
+  rev: string
+  /** Graph entry ids whose factories the script registers, in execution order. */
+  entries: string[]
+}
+
+/** Host release identity; two releases are the same when both fields are equal. */
+export interface WebBootRelease {
+  /** Release version label. */
+  version: string
+  /** Source commit fixed in when the Host was built; absent when the build recorded none. */
+  commit?: string
+}
+
 /** The composed client entry graph the host injects as `window.__DSH_BOOT__`. */
 export interface WebBootGraph {
-  // 中文：该修订号覆盖整张图的内容与 bundle 哈希。
-  /** Consistency anchor over the whole graph (content + bundle hashes). */
+  /** Consistency anchor over the current entry and batch descriptors. */
   rev: string
-  // 中文：条目按模块图排序；动态提供方先于通过 external 请求它的消费者。
+  /** Host release identity; absent from a Host that publishes none. */
+  release?: WebBootRelease
   /**
    * Composed entries in module-graph order — a dynamic package row precedes
    * rows whose `external` requests that package. Cordis activation order is
    * unrelated and remains owned by fiber service waiting.
    */
   entries: WebBootEntry[]
+  /**
+   * Initial combo descriptors. Every entry whose isolation excludes `script` belongs to exactly one
+   * descriptor; a script-isolated entry belongs to none and loads from its own {@link WebBootEntry.url}.
+   */
+  batches: WebBootBatch[]
 }
 
-/** 启动条目的 npm 包视图：包含模块表获取 bundle 所需的信息。 */
+/** The npm-package view of one boot row: what the module table needs to fetch the bundle. */
 export interface BootModuleRow {
-  /** 条目名等于包名，也是模块表的键。 */
+  /** Entry name == package name (module-table key). */
   id: string
-  /** Bundle 端点：'/plugins/<id>/client.js?rev=<rev>'。 */
+  /** Revisioned single-resource combo reference: the fallback when the row's batch fails and the reload target after HMR invalidation. */
   url: string
-  /** Bundle 内容哈希。 */
+  /** Content-addressed combo reference used before the first HMR invalidation. */
+  initialUrl: string
+  /** Opaque plugin-artifact revision used after HMR invalidation. */
   rev: string
-  /** 本行向模块表请求的模块 specifier；传输数据省略时为 []。 */
-  external: string[]
-}
-
-/** 启动条目的 Cordis 插件视图：包含组装条目所需信息，并规范化可选传输字段。 */
-export interface BootPluginRow {
-  /** 条目名等于包名。 */
-  id: string
-  /** 以包名表示的依赖边；传输数据省略时为 []。 */
+  /** Injected package rows whose factories arrive before this row materializes. */
   inject: string[]
-  /** 第一阶段预取层级；传输数据省略时为 false。 */
-  immediately: boolean
+  /** Module specifiers this row requests from the module table ([] when the wire omits them). */
+  external: string[]
+  /** Script and style isolation requested for this package; both false when the wire omits the mode. */
+  isolation: ClientIsolationFlags
 }
 
-/** 解析后的启动清单：一份传输数据，对应两种消费者视图。 */
+/** The cordis-plugin view of one boot row: what entry composition needs (optional wire fields normalized). */
+export interface BootPluginRow {
+  /** Entry name == package name. */
+  id: string
+  /** Package-name dependency edges ([] when the wire omits them). */
+  inject: string[]
+  /** Stage-one prefetch tier (false when the wire omits it). */
+  immediately: boolean
+  /** Synced Config values; undefined when the row has none. */
+  config?: SyncedConfigValues
+}
+
+/** The parsed boot manifest: one wire, two consumer views. */
 export interface BootManifest {
-  /** 覆盖整张图的一致性锚点。 */
+  /** Consistency anchor over the whole graph. */
   rev: string
-  /** 供模块表使用的条目。 */
+  /** Host release identity carried by the graph; absent when the Host publishes none. */
+  release?: WebBootRelease
+  /** Rows as the module table consumes them. */
   modules: BootModuleRow[]
-  /** 供条目组装逻辑使用的条目。 */
+  /** Rows as entry composition consumes them. */
   plugins: BootPluginRow[]
 }
 
 /**
- * 校验从 `dsh.client` 声明或启动传输数据读取的可选字符串数组字段。
- * @param subject - 指明包或传输行的诊断前缀。
- * @param field - 诊断中使用的字段名。
- * @param value - 原始字段值。
- * @returns 校验后的数组；字段缺失时返回 undefined。
- * @throws {Error} 字段存在但不是字符串数组时抛出。
+ * Validate an optional string-array field read from a `dsh.client` declaration
+ * or from the boot wire.
+ * @param subject - diagnostic prefix naming the package or the wire row.
+ * @param field - field name as it appears in the diagnostic.
+ * @param value - the raw field value.
+ * @returns the validated array, or undefined when the field is absent.
+ * @throws {Error} when the value is present but is not an array of strings.
  */
 export function optionalStringArray(subject: string, field: string, value: unknown): string[] | undefined {
   if (value === undefined) return undefined
@@ -129,21 +222,69 @@ export function optionalStringArray(subject: string, field: string, value: unkno
 }
 
 /**
- * 把模块 specifier 规范到拥有它的图条目。插件 bundle 就是包的 client half，因此
- * `<id>/client`（外部 bundle 发出的 exports 子路径）和裸包名解析为同一 exports。
- * require 路径和图组合都在这里规范化，使每个导入包可以请求其代码实际导入的子路径。
- * @param spec - bundle require 或声明写出的模块 specifier。
- * @returns 移除末尾 `/client` 后的 specifier。
+ * Narrow an unknown parsed JSON value to the `dsh.client` declaration. Shared
+ * by the node half's Loader scan and the roster generator, so both read a
+ * package's browser declaration through one validator.
+ * @param pkgName - package name used as the diagnostic prefix.
+ * @param value - the raw `dsh.client` field of the package manifest.
+ * @returns the validated declaration, or undefined when the field is absent.
+ * @throws {Error} when the field is present but any member is malformed.
+ */
+export function parseDshClient(pkgName: string, value: unknown): DshClientManifest | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'object' || value === null) {
+    throw new Error(`client-modules: ${pkgName} has a non-object dsh.client declaration`)
+  }
+  const decl = value as Record<string, unknown>
+  if (typeof decl.platform !== 'string') {
+    throw new Error(`client-modules: ${pkgName} dsh.client.platform must be a string`)
+  }
+  const inject = optionalStringArray(pkgName, 'dsh.client.inject', decl.inject)
+  const external = optionalStringArray(pkgName, 'dsh.client.external', decl.external)
+  if (decl.immediately !== undefined && typeof decl.immediately !== 'boolean') {
+    throw new Error(`client-modules: ${pkgName} dsh.client.immediately must be a boolean`)
+  }
+  return {
+    platform: decl.platform,
+    ...(inject !== undefined ? { inject } : {}),
+    ...(external !== undefined ? { external } : {}),
+    ...(decl.immediately !== undefined ? { immediately: decl.immediately } : {}),
+  }
+}
+
+/**
+ * The bare package-root specifier `specifier` names, or undefined for a subpath, a path, or any scheme-qualified
+ * specifier (`cordis:` builtins, `node:` modules, URLs).
+ * @param specifier - Loader row name.
+ * @returns the package name, or undefined.
+ */
+export function exactPackageSpecifier(specifier: string): string | undefined {
+  if (specifier.startsWith('@')) {
+    const parts = specifier.split('/')
+    return parts.length === 2 && parts.every(Boolean) ? specifier : undefined
+  }
+  return specifier.length > 0 && !specifier.includes('/') && !specifier.includes(':') ? specifier : undefined
+}
+
+/**
+ * Normalize a module specifier onto the graph row that owns it: a plugin bundle
+ * IS its package's client half, so `<id>/client` (the exports subpath external
+ * bundles emit) and the bare package name resolve to the same exports. Both the
+ * require path and graph composition normalize here, which is what lets each
+ * importing package request the subpath its own code imports.
+ * @param spec - module specifier as a bundle requires it or a declaration spells it.
+ * @returns the specifier with a trailing `/client` removed.
  */
 export function stripClientSuffix(spec: string): string {
   return spec.endsWith('/client') ? spec.slice(0, -'/client'.length) : spec
 }
 
 /**
- * 将 `window.__DSH_BOOT__` 解析为两种消费者视图。这里是传输边界：图缺失或格式错误
- * 时抛出异常，由 shell 明确展示失败；没有有效清单的页面无法启动任何内容。
- * @param wire - 原始 `window.__DSH_BOOT__` 值。
- * @returns 已规范化插件视图可选字段的清单。
+ * Parse `window.__DSH_BOOT__` into the two consumer views. Wire boundary:
+ * a missing or malformed graph throws (the shell shows the loud failure —
+ * a page without a valid manifest cannot boot anything).
+ * @param wire - the raw `window.__DSH_BOOT__` value.
+ * @returns the manifest with optional plugin-view fields normalized.
  */
 export function parseBootManifest(wire: unknown): BootManifest {
   if (typeof wire !== 'object' || wire === null) {
@@ -153,11 +294,19 @@ export function parseBootManifest(wire: unknown): BootManifest {
   if (typeof graph.rev !== 'string') {
     throw new Error('client-modules: boot manifest rev must be a string')
   }
+  const release = decodeRelease(graph.release)
+  if (release === null) {
+    throw new Error('client-modules: boot manifest release must carry a string version and an optional string commit')
+  }
   if (!Array.isArray(graph.entries)) {
     throw new Error('client-modules: boot manifest entries must be an array')
   }
-  const modules: BootModuleRow[] = []
+  if (!Array.isArray(graph.batches)) {
+    throw new Error('client-modules: boot manifest batches must be an array')
+  }
+  const moduleFields: Omit<BootModuleRow, 'initialUrl'>[] = []
   const plugins: BootPluginRow[] = []
+  const seenEntryIds = new Set<string>()
   for (const value of graph.entries as unknown[]) {
     if (typeof value !== 'object' || value === null) {
       throw new Error('client-modules: boot manifest entry is not an object')
@@ -167,134 +316,259 @@ export function parseBootManifest(wire: unknown): BootManifest {
     if (typeof row.id !== 'string' || typeof row.url !== 'string' || typeof row.rev !== 'string') {
       throw new Error(`client-modules: boot manifest entry ${where} must carry string id/url/rev`)
     }
+    if (seenEntryIds.has(row.id)) throw new Error(`client-modules: duplicate graph entry "${row.id}"`)
+    seenEntryIds.add(row.id)
     const subject = `boot manifest entry ${where}`
     const inject = optionalStringArray(subject, 'inject', row.inject)
     const external = optionalStringArray(subject, 'external', row.external)
     if (row.immediately !== undefined && typeof row.immediately !== 'boolean') {
       throw new Error(`client-modules: boot manifest entry ${where} immediately must be a boolean`)
     }
-    modules.push({
+    const isolation = parseClientIsolation(subject, 'isolation', row.isolation)
+    if (row.immediately === true && isolation.script) {
+      throw new Error(`client-modules: boot manifest entry ${where} cannot isolate scripts of a stage-one row`)
+    }
+    moduleFields.push({
       id: row.id,
       url: row.url,
       rev: row.rev,
+      inject: inject === undefined ? [] : [...inject],
       external: external === undefined ? [] : [...external],
+      isolation,
     })
+    if (row.config !== undefined && (typeof row.config !== 'object' || row.config === null || Array.isArray(row.config))) {
+      throw new Error(`client-modules: boot manifest entry ${where} config must be an object`)
+    }
     plugins.push({
       id: row.id,
       inject: inject === undefined ? [] : [...inject],
       immediately: row.immediately === true,
+      ...(row.config === undefined ? {} : { config: row.config as SyncedConfigValues }),
     })
   }
-  return { rev: graph.rev, modules, plugins }
+
+  const entryIds = new Set(moduleFields.map(row => row.id))
+  const scriptIsolated = new Set(moduleFields.filter(row => row.isolation.script).map(row => row.id))
+  const initialUrls = new Map<string, string>()
+  const batchUrls = new Set<string>()
+  for (const value of graph.batches as unknown[]) {
+    if (typeof value !== 'object' || value === null) {
+      throw new Error('client-modules: boot manifest batch is not an object')
+    }
+    const batch = value as Record<string, unknown>
+    const phase = batch.phase
+    if (phase !== 'bootstrap' && phase !== 'application') {
+      throw new Error(`client-modules: boot manifest batch phase must be "bootstrap" or "application", received ${JSON.stringify(phase)}`)
+    }
+    if (typeof batch.url !== 'string' || typeof batch.rev !== 'string') {
+      throw new Error(`client-modules: boot manifest ${phase} batch must carry string url/rev`)
+    }
+    if (batchUrls.has(batch.url)) {
+      throw new Error(`client-modules: boot manifest carries duplicate batch URL ${JSON.stringify(batch.url)}`)
+    }
+    batchUrls.add(batch.url)
+    const entries = optionalStringArray(`boot manifest ${phase} batch`, 'entries', batch.entries)
+    if (entries === undefined || entries.length === 0) {
+      throw new Error(`client-modules: boot manifest ${phase} batch entries must be a non-empty string array`)
+    }
+    for (const id of entries) {
+      if (!entryIds.has(id)) {
+        throw new Error(`client-modules: boot manifest ${phase} batch names unknown entry "${id}"`)
+      }
+      if (scriptIsolated.has(id)) {
+        throw new Error(`client-modules: boot manifest ${phase} batch names script-isolated entry "${id}"`)
+      }
+      if (initialUrls.has(id)) {
+        throw new Error(`client-modules: boot manifest entry "${id}" belongs to more than one batch`)
+      }
+      initialUrls.set(id, batch.url)
+    }
+  }
+  const modules = moduleFields.map((row): BootModuleRow => {
+    if (row.isolation.script) return { ...row, initialUrl: row.url }
+    const initialUrl = initialUrls.get(row.id)
+    if (initialUrl === undefined) {
+      throw new Error(`client-modules: boot manifest entry "${row.id}" belongs to no initial-load batch`)
+    }
+    return { ...row, initialUrl }
+  })
+  return { rev: graph.rev, ...(release === undefined ? {} : { release }), modules, plugins }
 }
 
-/** 一个 client bundle 通过 `window.__ModuleLoader__.load` 提交的 factory 注册。 */
-export interface ClientBundleRegistration {
-  /** 插件 id（包名），也是注册键；必须与当前执行的图条目一致。 */
-  id: string
-  /**
-   * 包含整个 bundle 主体的闭包 factory：接收绑定到模块表的同步 require，并返回
-   * bundle exports；只在实例化时执行一次。
-   */
-  factory: (require: (spec: string) => unknown) => Record<string, unknown>
+/**
+ * Decode a wire release identity, dropping members outside {@link WebBootRelease}.
+ * @param value - the graph's `release` member.
+ * @returns the release, undefined when absent, or null when present but malformed.
+ */
+function decodeRelease(value: unknown): WebBootRelease | undefined | null {
+  if (value === undefined) return undefined
+  const release = typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined
+  const commit = release?.commit
+  if (release === undefined || typeof release.version !== 'string' || (commit !== undefined && typeof commit !== 'string')) return null
+  return { version: release.version, ...(commit === undefined ? {} : { commit }) }
 }
 
-/** Web 入口创建客户端模块系统时传入的参数。 */
+/**
+ * Read a Host graph's release without validating the rest of the graph, so releases stay comparable
+ * when another release changes the graph format.
+ * @param wire - JSON-decoded graph received from the Host.
+ * @returns the release, or undefined when the graph carries none or it cannot be read.
+ */
+export function readRelease(wire: unknown): WebBootRelease | undefined {
+  if (typeof wire !== 'object' || wire === null) return undefined
+  return decodeRelease((wire as Record<string, unknown>).release) ?? undefined
+}
+
+/** Registration face of one shared browser artifact manifest. */
+export type ClientBundleRegistration = DshClientModuleManifest
+
+/** Inputs passed by the web entry when it creates the client module system. */
 export interface ClientModuleCreateOptions {
-  /** Host 注入的原始启动图；modules bundle 负责校验和投影。 */
+  /** Raw Host-injected boot graph; the modules bundle owns validation and projection. */
   boot: unknown
-  /** 模块表 seed：平台单例 specifier → shell 实例。 */
-  staticModules: Record<string, unknown>
-  /** Bundle 加载钩子；默认为同源 classic `<script src>` 元素。 */
+  /** Initially delivered manifests; registration does not evaluate their JavaScript or metadata. */
+  staticModules: readonly DshClientModuleManifest[]
+  /** Execution hook for the module system’s Main Realm; defaults to the page script transport. */
   loadBundle?: (url: string) => Promise<void>
+  /** Package-asset reference hook behind {@link ClientBundleRequire.asset}. Defaults to returning the reference. */
+  resolveAsset?: (reference: string) => string
 }
 
-/** Factory 经 HTML bootstrap facade 实例化后的 modules bundle。 */
+/** The modules bundle after its factory has been materialized by the HTML bootstrap facade. */
 export interface ClientBootstrapModule {
-  /** Modules bundle 注册携带的图/模块 id。 */
+  /** Graph/module id carried by the modules bundle registration. */
   id: string
-  /** Cordis 随后激活 modules 条目时复用的已实例化 exports。 */
+  /** Materialized exports reused when Cordis later activates the modules entry. */
   exports: Record<string, unknown>
 }
 
-/** 稳定的页面全局 facade：先排队早期 bundle 注册，随后切换为活动注册。 */
+/** Stable page-global facade: queues early bundle registrations, then registers them live. */
 export interface ClientModuleLoaderTarget {
-  /** {@link create} 前进入队列；返回后直接注册。 */
+  /** Queue before {@link create}; live registration after it returns. */
   mode: 'queue' | 'live'
-  /** 模块系统创建前由解析器预载 script 提交的注册。 */
+  /** Registrations submitted by parser-preloaded scripts before the module system exists. */
   pendingQueue: ClientBundleRegistration[]
-  /** 根据 {@link mode} 排队或立即注册一个 bundle factory。 */
+  /** Queue or immediately register one bundle factory according to {@link mode}. */
   load(registration: ClientBundleRegistration): void
-  /** 根据解析器预载的 modules bundle 恰好创建一次模块系统。 */
+  /** Create the module system exactly once from the parser-preloaded modules bundle. */
   create(options: ClientModuleCreateOptions): ClientModuleSystem
 }
 
-/** Web 启动协议的 Window API：Host 注入的图和注册 facade。 */
+/** Window API of the web boot protocol: the host-injected graph and registration facade. */
 export interface DshWindow {
-  /** Host 组装的条目图，在 shell bundle 运行前注入；经 {@link parseBootManifest} 前保持原始传输值。 */
+  /** Host-composed entry graph, injected before the shell bundle runs; wire-boundary raw until {@link parseBootManifest}. */
   __DSH_BOOT__?: unknown
-  /** HTML 安装的 facade：先是待处理注册队列，随后成为活动模块系统目标。 */
+  /** HTML-installed facade: a pending registration queue, then the live module-system target. */
   __ModuleLoader__?: ClientModuleLoaderTarget
 }
 
-/** {@link ClientModuleLoader.loadCache} 中逐模块保存的记录；当前模块图为扁平结构。 */
+/** Per-module bookkeeping in {@link ClientModuleLoader.loadCache} (flat module-graph boundary). */
 export interface ClientModuleRecord {
-  /** 模块 id，即条目名或包名。 */
+  /** Module id (entry name / package name). */
   id: string
-  /** 已实例化 exports：来自 factory 或 bootstrap 注册的 `module.exports`。 */
+  /** Package identity shared by its entry and package-local chunks. */
+  readonly ownerId: string
+  /** Isolation of the owning package when its factory was loaded. */
+  readonly isolation: ClientIsolationFlags
+  /** Materialized exports (`module.exports` from a factory or bootstrap registration). */
   exports: unknown
-  /** 实例化期间注入并归本模块所有的 `<style data-plugin>` 标签 id，即 `data-plugin-css` 值。 */
-  styles: string[]
-  /** 已观测到的 `require()` 依赖边；当前只会出现模块表中的名称。 */
+  /** Deferred metadata producer; JavaScript materialization does not evaluate it. */
+  meta?: ClientModuleMetaFactory
+  /** Observed `require()` edges (module-graph boundary; only table words can appear). */
   edges: Set<string>
 }
 
 /**
- * vendored Loader 与客户端 HMR 插件使用的内部接口子集。shell 启动时将其挂到
- * `ctx.loader.internal`，并以 `ctx.modules` 提供。
+ * The internal-contract subset the vendored Loader and the client HMR plugin
+ * consume. Mounted on `ctx.loader.internal` by the shell boot and provided
+ * as `ctx.modules`.
  */
-export interface ClientModuleLoader {
-  /** 用于区分 Node 内部 Loader 结构（'v1'/'v2'）的判别字段。 */
-  version: 'client'
-  /** 模块系统创建后与 Web 入口共享的已解析 Host 启动图。 */
-  manifest: BootManifest
-  /** 已实例化模块注册表：id → record；条目治理侧通过它读取 exports。 */
-  loadCache: Map<string, ClientModuleRecord>
+export interface ClientModuleLoader extends ScriptRealmRegistryHost {
   /**
-   * vendored Loader 的 `tree.import` 使用的内部接口。按照模块文档所述的分支顺序
-   * 解析 `specifier`，必要时获取并执行 bundle。
-   * @param specifier - 模块 specifier，即条目名或模块表名称。
-   * @param parentURL - 导入方 URL；客户端模块图为扁平结构，因此未使用。
-   * @param attrs - Import attributes；未使用，仅用于与 Node Loader 接口保持一致。
-   * @returns 模块 exports。
+   * Observe changes to {@link activeRecords} and to their cross-package dependency edges.
+   * @param listener - Called after a record materializes, records are released, or a record requests another package.
+   * @returns The subscription disposer.
+   */
+  subscribeModules(listener: () => void): () => void
+  /**
+   * Records whose code can still be running: every {@link loadCache} record, plus the previous records of a
+   * package under live replacement until its old runtime has been torn down.
+   * @returns Previous records of replaced packages, then materialized records in registry order.
+   */
+  activeRecords(): Iterable<ClientModuleRecord>
+  /**
+   * Resolve an asset reference through the startup carrier.
+   * @param reference - Compiled package-asset reference.
+   * @returns The carrier's resolved URL.
+   */
+  resolveAsset(this: void, reference: string): string
+
+  /** Discriminant against Node's internal loader shapes ('v1'/'v2'). */
+  version: 'client'
+  /** Latest parsed Host graph, updated by live entry reconciliation. */
+  manifest: BootManifest
+  /** Page-owned entry reconciliation, shared by boot, graph updates and HMR. */
+  entries: ClientEntries
+  /** Materialized-module registry: entry or package-local chunk id → record. */
+  loadCache: Map<string, ClientModuleRecord>
+  /** Initial execution environment, fixed when the module system is constructed. */
+  readonly mainRealm: Pick<ScriptRealm, 'id' | 'execute' | 'dispose'>
+  /** Stop accepting scripts, dispose isolated Realms, and await pending carrier operations. */
+  dispose(): Promise<void>
+  /**
+   * Internal contract consumed by the vendored Loader's `tree.import`. Resolves
+   * `specifier` through the branch order documented on the module, fetching
+   * and executing a bundle when needed.
+   * @param specifier - module specifier (entry name or table word).
+   * @param parentURL - importer URL (unused — the client module graph is flat).
+   * @param attrs - Import attributes (unused; interface parity with Node's loader contract).
+   * @returns the module's exports.
    */
   import(specifier: string, parentURL: string, attrs: Record<string, unknown>): Promise<unknown>
   /**
-   * 第一阶段到达：先加载条目声明的动态请求，再加载自身 script，从而注册各自 factory；
-   * 此时不实例化，模块副作用会等到 import。对已经实例化的 bootstrap id 不执行操作。
-   * 已注册图条目仍会先注册未解析的声明请求，再跳过自身 script；并发到达共享同一个
-   * 进行中任务。HMR 若要强制重新加载，需先调用 {@link invalidate}。
-   * @param id - 图条目名。
+   * Stage-one arrival: load the entry's declared dynamic requests, then its
+   * own script, to register their factories (no materialization — module side
+   * effects wait for import).
+   * No-op for materialized bootstrap ids. A registered graph row still
+   * registers any unresolved declared requests before skipping its own script;
+   * concurrent arrivals share one in-flight task. To force a fresh load (HMR),
+   * {@link invalidate} first.
+   * @param id - graph entry name.
    */
   prefetch(id: string): Promise<void>
   /**
-   * 完整重置一个非 bootstrap 模块：删除已注册 factory 和实例化记录，使下次
-   * prefetch/import 重新加载；这是 HMR 的失效钩子。bootstrap 模块保持实例化。
-   * @param id - 要失效的条目名。
+   * The last failure of {@link import} or {@link prefetch} for one graph row:
+   * transport, registration, dependency cascade, or factory execution. Cleared
+   * by a later success and by {@link invalidate}. The boot audit reads it to
+   * report why a Loader entry has no fiber.
+   * @param id - graph entry name.
+   * @returns the recorded failure, or `undefined` when the row never failed or succeeded since.
    */
-  invalidate(id: string): void
+  importError(id: string): Error | undefined
+  /**
+   * Full reset of one non-bootstrap package: drop its entry and chunk factories
+   * and materialized records so the next prefetch/import loads its one-resource
+   * combo script rather than the initial multi-resource request. The bootstrap
+   * module remains materialized.
+   * @param id - entry name to invalidate.
+   * @param rev - New content revision from the HMR frame; omitted to reuse
+   * the graph revision or for page-local modules that register directly.
+   */
+  invalidate(id: string, rev?: string): void
 }
 
-/** Modules bundle 的 bootstrap 导出组装的内部构造参数。 */
+/** Internal construction inputs assembled by the modules bundle's bootstrap export. */
 export interface ClientModuleSystemOptions {
-  /** 由最终模块系统拥有的已解析启动图。 */
+  /** Boot graph validated by {@link parseBootManifest}, owned by the resulting module system. */
   manifest: BootManifest
-  /** 模块表 seed：平台单例 specifier → shell 实例。 */
-  staticModules: Record<string, unknown>
-  /** HTML 安装的稳定注册 facade，用于从队列模式切换到活动模式。 */
+  /** Initially delivered manifests; registration does not evaluate their JavaScript or metadata. */
+  staticModules: readonly DshClientModuleManifest[]
+  /** Stable HTML-installed registration facade to switch from queue to live mode. */
   registrationTarget: ClientModuleLoaderTarget
-  /** 创建系统时消费的已实例化 modules bundle。 */
+  /** Already-materialized modules bundle consumed while creating the system. */
   bootstrapModule: ClientBootstrapModule
-  /** Bundle 加载钩子；默认为同源 classic `<script src>` 元素。 */
+  /** Execution hook for the module system’s Main Realm; defaults to the page script transport. */
   loadBundle?: (url: string) => Promise<void>
+  /** Package-asset reference hook behind {@link ClientBundleRequire.asset}. Defaults to returning the reference. */
+  resolveAsset?: (reference: string) => string
 }

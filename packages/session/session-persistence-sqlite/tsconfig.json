@@ -9,25 +9,40 @@
   ],
   "references": [
     {
+      "path": "../session-persistence-jsonl"
+    },
+    {
+      "path": "../../../vendor/schemastery"
+    },
+    {
       "path": "../../../vendor/cosmokit"
     },
     {
       "path": "../../../vendor/cordis"
     },
     {
-      "path": "../../../vendor/schemastery"
+      "path": "../../llm/llm"
     },
     {
       "path": "../../core/session"
     },
     {
-      "path": "../../llm/llm"
-    },
-    {
       "path": "../session-persistence"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../session-format"
+    },
+    {
+      "path": "../session-format-v3-to-v4"
+    },
+    {
+      "path": "../../util/brand"
+    },
+    {
+      "path": "../../../native/system/packages/entry"
+    },
+    {
+      "path": "../../util/values"
     }
   ]
 }

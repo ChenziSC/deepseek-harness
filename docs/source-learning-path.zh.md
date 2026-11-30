@@ -31,7 +31,7 @@
 1. **命令分派：**[`apps/cli/src/bin.ts`](../apps/cli/src/bin.ts) 的顶层 `switch` 只选择 `profile`、`plugin` 或 `dump-config` 路径；动态导入避免其他模式进入当前启动链。
 2. **Profile 组合：**[`apps/cli/src/profile-boot.ts`](../apps/cli/src/profile-boot.ts) 读取 profile manifest，把组合包、用户 patch 与命令行 overlay 按优先级组成配置。
 3. **根上下文：**[`packages/boot/app-boot/src/index.ts`](../packages/boot/app-boot/src/index.ts) 的 `boot()` 创建 Cordis 根上下文、挂载 include，并等待配置树全部激活。
-4. **实际装配：**[`apps/cli/config/agent-presets/standard/agent.cordis.yml`](../apps/cli/config/agent-presets/standard/agent.cordis.yml) 与 [`packages/bundle/web-app/cordis.patch.yml`](../packages/bundle/web-app/cordis.patch.yml) 展示“功能由插件行组成”的最终形态。
+4. **实际装配：**[`packages/bundle/base/cordis.patch.yml`](../packages/bundle/base/cordis.patch.yml) 与 [`packages/bundle/web-app/cordis.patch.yml`](../packages/bundle/web-app/cordis.patch.yml) 展示“功能由插件行组成”的最终形态。
 
 **观察点：**运行 `pnpm dsh --profile web --dump-config`，从输出中任选一个 UI 插件，反查是哪一层 patch 将它插入树中。
 
@@ -76,7 +76,7 @@
 1. **领取输入：**`ReactLoopAgent.preStep()` 从 inbox 领取目标消息，并组装本步骤使用的系统提示词上下文。
 2. **建立边界：**`ReactLoopAgent.turn()` 追加 `turn/start` 与 `step/start`，然后把领取的消息写成 `user/message`。
 3. **请求模型：**`ReactLoopAgent.step()` 解析模型目标、收集工具 schema，并通过 `prepareCall()` 把能力检查与实际 stream 固定在同一份 Provider 配置快照上，随后记录流式输出。
-4. **执行工具：**[`packages/core/agent-loop/src/tool-calls.ts`](../packages/core/agent-loop/src/tool-calls.ts) 配对工具调用与结果；新 inbox 消息可进入下一步骤。
+4. **执行工具：**[`packages/core/tools/src/batch.ts`](../packages/core/tools/src/batch.ts) 配对工具调用与结果；新 inbox 消息可进入下一步骤。
 5. **确定结束：**循环追加 `step/end` 和 `turn/end`，保留 completed、max-tokens、blocked、aborted 或 error 等结构化原因。
 
 **观察点：**运行一个只需回答的问题和一个需要工具的问题，对比两份日志中的 Turn/Step 数量与事件顺序。
@@ -107,7 +107,7 @@
 1. **追加事实：**[`packages/core/session/src/types.ts`](../packages/core/session/src/types.ts) 定义事件信封和类型扩展方式。
 2. **持久化：**[`packages/session/session-persistence/README.zh.md`](../packages/session/session-persistence/README.zh.md) 说明 prepare、append 与恢复职责。
 3. **Host 投影：**[`packages/session/session-projection/src/index.ts`](../packages/session/session-projection/src/index.ts) 的注册表把多个投影单元折叠成可查询状态。
-4. **客户端镜像：**[`packages/client/runtime/src/client/sessions/projection-store.ts`](../packages/client/runtime/src/client/sessions/projection-store.ts) 保存 Host 投影值；[`conversation-assembler.ts`](../packages/client/runtime/src/client/sessions/conversation-assembler.ts) 再把事件窗口组装成各视图的业务 Node。
+4. **客户端镜像：**[`packages/api/session-controller/src/client/sessions/projection-store.ts`](../packages/api/session-controller/src/client/sessions/projection-store.ts) 保存 Host 投影值；[`assembler.ts`](../packages/client/ui-conversation/src/client/conversation/assembler.ts) 再把事件窗口组装成各视图的业务 Node。
 
 **观察点：**从一个 UI 统计值反向追踪到投影单元，再追到它消费的会话事件；确认分页不会改变该值。
 
@@ -136,7 +136,7 @@
 
 1. **模块协议：**[`packages/client/modules/src/client/manifest.ts`](../packages/client/modules/src/client/manifest.ts) 定义 Host 描述模块所需的记录及依赖关系。
 2. **模块装载：**[`packages/client/modules/src/client/system.ts`](../packages/client/modules/src/client/system.ts) 提供模块工厂、`require` 与动态 bundle 加载。
-3. **客户端根：**[`packages/client/runtime/src/client/index.ts`](../packages/client/runtime/src/client/index.ts) 注册会话、workspace 与通用客户端服务。
+3. **客户端根：**[`packages/api/session-controller/src/client/index.ts`](../packages/api/session-controller/src/client/index.ts) 注册会话、workspace 与通用客户端服务。
 4. **页面组合：**[`packages/client/ui-conversation/src/client/apply.ts`](../packages/client/ui-conversation/src/client/apply.ts) 声明会话页骨架与 slot；工具、附件、模型选择等包各自填入具名位置。
 
 **观察点：**从 `conversation.view` 或 `tool.call.toolview` 任选一个 slot，列出 owner、注册者、注入 props 与卸载结果。
@@ -150,7 +150,7 @@
 **运行分区：**
 
 1. **输入状态机：**[`packages/client/ui-conversation/src/client/input/machine.ts`](../packages/client/ui-conversation/src/client/input/machine.ts) 管理草稿阶段；`facade.ts` 把 UI 操作映射为提交事务。
-2. **接纳与持久规范化：**[`packages/host/apiproxy/src/api-proxy.ts`](../packages/host/apiproxy/src/api-proxy.ts) 在追加消息事件前原子接纳整批图片；[`packages/attachment/attachment-local/src/normalization.ts`](../packages/attachment/attachment-local/src/normalization.ts) 把格式、方向、色彩空间和尺寸收敛成 Provider 无关的规范化对象。会话日志只保存内容寻址引用。
+2. **接纳与持久规范化：**[`packages/api/gateway/src/index.ts`](../packages/api/gateway/src/index.ts) 在追加消息事件前原子接纳整批图片；[`packages/attachment/attachment-local/src/normalization.ts`](../packages/attachment/attachment-local/src/normalization.ts) 把格式、方向、色彩空间和尺寸收敛成 Provider 无关的规范化对象。会话日志只保存内容寻址引用。
 3. **路由请求投影：**[`packages/attachment/attachment-local/src/request-image.ts`](../packages/attachment/attachment-local/src/request-image.ts) 按模型路由的像素与编码字节预算生成确定性请求版本；variant id 覆盖原附件身份与全部转换策略，可复用缓存而不让 Provider 限制污染持久层。
 4. **请求容量与 Provider 表示：**[`packages/llm/llm/src/content.ts`](../packages/llm/llm/src/content.ts) 用确定性英文占位符替换最早的超额图片；[`packages/llm/llm-deepseek/src/adapter.ts`](../packages/llm/llm-deepseek/src/adapter.ts) 优先让整份请求使用 Files API file id，任一解析失败则把整份请求重新按 base64 上限裁剪和序列化，避免一份请求混用两种表示。pi-ai 路由直接使用相同请求版本生成 base64 Context。
 5. **插件设置：**[`packages/client/ui-settings/README.zh.md`](../packages/client/ui-settings/README.zh.md) 说明插件自有 schema 如何经 Host 镜像进入统一设置界面。
@@ -196,10 +196,10 @@
 
 **运行分区：**
 
-1. **Service Definition：**[`packages/code-runtime/code-runtime/src/index.ts`](../packages/code-runtime/code-runtime/src/index.ts) 定义语言、绑定、请求与结果，不选择具体隔离实现。
-2. **Service Provider：**[`packages/code-runtime/code-runtime-worker-thread/src/index.ts`](../packages/code-runtime/code-runtime-worker-thread/src/index.ts) 提供 Worker 线程执行；Python 提供方另有 fd3 JSONL 协议。
-3. **协议边界：**[`packages/code-runtime/code-runtime-python/src/protocol.ts`](../packages/code-runtime/code-runtime-python/src/protocol.ts) 验证跨进程消息、预算与错误分类；字段和机器输出保持英文且稳定。
-4. **Consumer：**[`packages/core/tools/src/code-mode.ts`](../packages/core/tools/src/code-mode.ts) 把已注册运行时转换成模型可调用的 Code Mode 工具。
+1. **Service Definition：**[`packages/ptc-runtime/ptc-runtime/src/index.ts`](../packages/ptc-runtime/ptc-runtime/src/index.ts) 定义语言、绑定、请求与结果，不选择具体隔离实现。
+2. **Service Provider：**[`packages/ptc-runtime/ptc-runtime-node/src/index.ts`](../packages/ptc-runtime/ptc-runtime-node/src/index.ts) 提供 Node 运行时执行。
+3. **协议边界：**[`packages/ptc-runtime/ptc-runtime-node/src/protocol.ts`](../packages/ptc-runtime/ptc-runtime-node/src/protocol.ts) 验证跨进程消息、预算与错误分类；字段和机器输出保持英文且稳定。
+4. **Consumer：**[`packages/core/tool-registry-ptc/src/ptc.ts`](../packages/core/tool-registry-ptc/src/ptc.ts) 把已注册运行时转换成模型可调用的程序化工具调用入口。
 
 **观察点：**替换或禁用一个 Service Provider，确认 Consumer 的请求类型不变，并记录缺少提供方时在哪个最早可判定位置失败。
 

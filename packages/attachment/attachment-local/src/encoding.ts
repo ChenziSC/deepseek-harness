@@ -1,33 +1,69 @@
-/** 持久规范化与模型请求图片编码器共用的惰性候选执行器。 */
+/** Shared quality ladder and lazy candidate execution for normalization and request-image encoders. */
 
-/** 一个携带完整编码字节的候选结果。 */
+import type { Sharp } from 'sharp'
+
+/** Shared ladder for both encoders: spaced so each step buys a real size reduction. */
+export const IMAGE_ENCODING_QUALITIES = [85, 75, 60] as const
+/** Fixed lossy-WebP effort; deeper search costs 3-4x encode time for about 5% size. */
+export const WEBP_ENCODING_EFFORT = 0
+
+/** One ladder output carrying its complete bytes and exact facts. */
+export interface EncodedImage {
+  data: Uint8Array
+  mediaType: 'image/jpeg' | 'image/webp'
+  width: number
+  height: number
+}
+
+async function encode(pipeline: Sharp, mediaType: EncodedImage['mediaType'], quality: number): Promise<EncodedImage> {
+  const encoded = mediaType === 'image/webp'
+    ? pipeline.webp({ quality, effort: WEBP_ENCODING_EFFORT })
+    : pipeline.jpeg({ quality })
+  const { data, info } = await encoded.toBuffer({ resolveWithObject: true })
+  return { data: new Uint8Array(data), mediaType, width: info.width, height: info.height }
+}
+
+/**
+ * Build the lazy quality ladder for one prepared pipeline: WebP keeps a source
+ * alpha channel, everything else is JPEG.
+ * @param prepared - sized sRGB pipeline; cloned per candidate.
+ * @param hasAlpha - decoded source alpha fact selecting the codec.
+ * @returns encoders ordered from highest to lowest ladder quality.
+ */
+export function encodingLadder(prepared: Sharp, hasAlpha: boolean): Array<() => Promise<EncodedImage>> {
+  const mediaType = hasAlpha ? 'image/webp' : 'image/jpeg'
+  return IMAGE_ENCODING_QUALITIES.map(quality => (
+    () => encode(prepared.clone(), mediaType, quality)
+  ))
+}
+
+/** One encoded candidate carrying its complete bytes. */
 export interface EncodedCandidate {
   data: Uint8Array
 }
 
-/** 在同一光栅尺寸下耗尽候选格式仍无超内输出时的结果。 */
+/** Result of exhausting candidates at one raster size without a fitting output. */
 export interface ExhaustedEncoding<T extends EncodedCandidate> {
   smallest: T
 }
 
 /**
- * 按偏好顺序执行编码候选，找到第一个不超字节上限的输出即停止。候选保持惰性，
- * 使 PNG/WebP/JPEG 的后备转换只在前一结果超限后发生。
- * @param attempts - 从首选到后备排列的惰性编码器。
- * @param maxBytes - 编码字节数正数上限。
- * @returns 第一个超内候选；全部超限时返回其中最小的结果，供上层计算缩小比例。
+ * Execute encoding candidates in preference order and stop after the first fitting output.
+ * @param attempts - lazy encoders ordered from preferred to fallback representation.
+ * @param imageTargetBytes - positive encoded-byte target.
+ * @returns the first fitting candidate, otherwise the smallest completed fallback.
  */
 export async function encodeFirstWithinLimit<T extends EncodedCandidate>(
   attempts: readonly (() => Promise<T>)[],
-  maxBytes: number,
+  imageTargetBytes: number,
 ): Promise<T | ExhaustedEncoding<T>> {
   const [first, ...remaining] = attempts
   if (first === undefined) throw new Error('image encoding requires at least one candidate')
   let smallest = await first()
-  if (smallest.data.byteLength <= maxBytes) return smallest
+  if (smallest.data.byteLength <= imageTargetBytes) return smallest
   for (const attempt of remaining) {
     const candidate = await attempt()
-    if (candidate.data.byteLength <= maxBytes) return candidate
+    if (candidate.data.byteLength <= imageTargetBytes) return candidate
     if (candidate.data.byteLength < smallest.data.byteLength) {
       smallest = candidate
     }
@@ -36,9 +72,9 @@ export async function encodeFirstWithinLimit<T extends EncodedCandidate>(
 }
 
 /**
- * 判断某一尺寸下的惰性编码是否已耗尽所有候选。
- * @param result - 第一个超内候选，或候选耗尽结果。
- * @returns 是否每个候选都超过字节上限。
+ * Whether a lazy encoding result exhausted every candidate at one size.
+ * @param result - first fitting candidate or exhausted result.
+ * @returns whether every candidate exceeded the byte target.
  */
 export function isExhaustedEncoding<T extends EncodedCandidate>(
   result: T | ExhaustedEncoding<T>,

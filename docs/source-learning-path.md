@@ -31,7 +31,7 @@ A request does not make the CLI call one large function. The application first l
 1. **Command dispatch:** The top-level `switch` in [`apps/cli/src/bin.ts`](../apps/cli/src/bin.ts) selects only the `profile`, `plugin`, or `dump-config` path. Dynamic imports keep other modes out of the current launch path.
 2. **Profile composition:** [`apps/cli/src/profile-boot.ts`](../apps/cli/src/profile-boot.ts) reads the profile manifest and composes bundles, user patches, and command-line overlays in priority order.
 3. **Root context:** `boot()` in [`packages/boot/app-boot/src/index.ts`](../packages/boot/app-boot/src/index.ts) creates the Cordis root context, mounts the include, and waits until the entire configuration tree activates.
-4. **Concrete assembly:** [`apps/cli/config/agent-presets/standard/agent.cordis.yml`](../apps/cli/config/agent-presets/standard/agent.cordis.yml) and [`packages/bundle/web-app/cordis.patch.yml`](../packages/bundle/web-app/cordis.patch.yml) show the final form in which plugin rows compose a feature.
+4. **Concrete assembly:** [`packages/bundle/base/cordis.patch.yml`](../packages/bundle/base/cordis.patch.yml) and [`packages/bundle/web-app/cordis.patch.yml`](../packages/bundle/web-app/cordis.patch.yml) show the final form in which plugin rows compose a feature.
 
 **Observation:** Run `pnpm dsh --profile web --dump-config`, choose one UI plugin in the output, and identify which patch layer inserted it into the tree.
 
@@ -76,7 +76,7 @@ A request does not make the CLI call one large function. The application first l
 1. **Claim input:** `ReactLoopAgent.preStep()` claims target messages from the inbox and assembles the system-prompt context for this step.
 2. **Establish boundaries:** `ReactLoopAgent.turn()` appends `turn/start` and `step/start`, then records claimed messages as `user/message` events.
 3. **Request the model:** `ReactLoopAgent.step()` resolves the model target, collects tool schemas, and uses `prepareCall()` to bind capability checks and the actual stream to one provider-configuration snapshot before recording streaming output.
-4. **Execute tools:** [`packages/core/agent-loop/src/tool-calls.ts`](../packages/core/agent-loop/src/tool-calls.ts) pairs tool calls with results. New inbox messages may enter the next step.
+4. **Execute tools:** [`packages/core/tools/src/batch.ts`](../packages/core/tools/src/batch.ts) pairs tool calls with results. New inbox messages may enter the next step.
 5. **Determine the ending:** The loop appends `step/end` and `turn/end`, preserving a structured completed, max-tokens, blocked, aborted, or error reason.
 
 **Observation:** Run one question that needs only an answer and one that needs a tool. Compare their Turn/Step counts and event order.
@@ -107,7 +107,7 @@ A request does not make the CLI call one large function. The application first l
 1. **Append facts:** [`packages/core/session/src/types.ts`](../packages/core/session/src/types.ts) defines the event envelope and type-extension mechanism.
 2. **Persist:** [`packages/session/session-persistence/README.md`](../packages/session/session-persistence/README.md) explains prepare, append, and recovery responsibilities.
 3. **Host projection:** The registry in [`packages/session/session-projection/src/index.ts`](../packages/session/session-projection/src/index.ts) folds multiple projection units into queryable state.
-4. **Client mirror:** [`packages/client/runtime/src/client/sessions/projection-store.ts`](../packages/client/runtime/src/client/sessions/projection-store.ts) stores Host projection values. [`conversation-assembler.ts`](../packages/client/runtime/src/client/sessions/conversation-assembler.ts) then assembles an event window into business nodes for each view.
+4. **Client mirror:** [`packages/api/session-controller/src/client/sessions/projection-store.ts`](../packages/api/session-controller/src/client/sessions/projection-store.ts) stores Host projection values. [`assembler.ts`](../packages/client/ui-conversation/src/client/conversation/assembler.ts) then assembles an event window into business nodes for each view.
 
 **Observation:** Trace one UI statistic back to its projection unit and then to the Session events it consumes. Confirm that paging does not change its value.
 
@@ -136,7 +136,7 @@ A request does not make the CLI call one large function. The application first l
 
 1. **Module protocol:** [`packages/client/modules/src/client/manifest.ts`](../packages/client/modules/src/client/manifest.ts) defines the records and dependencies the Host uses to describe modules.
 2. **Module loading:** [`packages/client/modules/src/client/system.ts`](../packages/client/modules/src/client/system.ts) provides module factories, `require`, and dynamic bundle loading.
-3. **Client root:** [`packages/client/runtime/src/client/index.ts`](../packages/client/runtime/src/client/index.ts) registers Session, workspace, and common client services.
+3. **Client root:** [`packages/api/session-controller/src/client/index.ts`](../packages/api/session-controller/src/client/index.ts) registers Session, workspace, and common client services.
 4. **Page composition:** [`packages/client/ui-conversation/src/client/apply.ts`](../packages/client/ui-conversation/src/client/apply.ts) declares the conversation-page skeleton and slots. Tool, attachment, model-selection, and other packages fill named positions independently.
 
 **Observation:** Choose either the `conversation.view` or `tool.call.toolview` slot and list its owner, registrants, injected props, and unload result.
@@ -150,7 +150,7 @@ A request does not make the CLI call one large function. The application first l
 **Runtime blocks:**
 
 1. **Input state machine:** [`packages/client/ui-conversation/src/client/input/machine.ts`](../packages/client/ui-conversation/src/client/input/machine.ts) manages draft phases. `facade.ts` maps UI actions to submission transactions.
-2. **Admission and durable normalization:** [`packages/host/apiproxy/src/api-proxy.ts`](../packages/host/apiproxy/src/api-proxy.ts) atomically admits the whole image batch before appending the message event. [`packages/attachment/attachment-local/src/normalization.ts`](../packages/attachment/attachment-local/src/normalization.ts) converges format, orientation, colour space, and size into a provider-independent normalized object. The Session log stores only its content-addressed reference.
+2. **Admission and durable normalization:** [`packages/api/gateway/src/index.ts`](../packages/api/gateway/src/index.ts) atomically admits the whole image batch before appending the message event. [`packages/attachment/attachment-local/src/normalization.ts`](../packages/attachment/attachment-local/src/normalization.ts) converges format, orientation, colour space, and size into a provider-independent normalized object. The Session log stores only its content-addressed reference.
 3. **Route request projection:** [`packages/attachment/attachment-local/src/request-image.ts`](../packages/attachment/attachment-local/src/request-image.ts) generates a deterministic request version under the model route's pixel and encoded-byte budgets. Its variant id covers the source attachment identity and every transformation policy, allowing cache reuse without leaking provider limits into durable storage.
 4. **Request capacity and provider representation:** [`packages/llm/llm/src/content.ts`](../packages/llm/llm/src/content.ts) replaces the oldest excess images with deterministic English placeholders. [`packages/llm/llm-deepseek/src/adapter.ts`](../packages/llm/llm-deepseek/src/adapter.ts) first represents every retained image through a Files API file id; if any resolution fails, it re-trims and reserializes the whole request under the base64 bound so one request never mixes representations. A pi-ai route builds its base64 Context from the same request versions.
 5. **Plugin settings:** [`packages/client/ui-settings/README.md`](../packages/client/ui-settings/README.md) explains how plugin-owned schemas enter the unified settings UI through a Host mirror.
@@ -196,10 +196,10 @@ A request does not make the CLI call one large function. The application first l
 
 **Runtime blocks:**
 
-1. **Service Definition:** [`packages/code-runtime/code-runtime/src/index.ts`](../packages/code-runtime/code-runtime/src/index.ts) defines languages, bindings, requests, and results without selecting an isolation implementation.
-2. **Service Provider:** [`packages/code-runtime/code-runtime-worker-thread/src/index.ts`](../packages/code-runtime/code-runtime-worker-thread/src/index.ts) supplies Worker-thread execution. The Python provider has a separate fd3 JSONL protocol.
-3. **Protocol boundary:** [`packages/code-runtime/code-runtime-python/src/protocol.ts`](../packages/code-runtime/code-runtime-python/src/protocol.ts) validates cross-process messages, budgets, and error classification. Fields and machine output stay stable English.
-4. **Consumer:** [`packages/core/tools/src/code-mode.ts`](../packages/core/tools/src/code-mode.ts) turns a registered runtime into a model-callable Code Mode tool.
+1. **Service Definition:** [`packages/ptc-runtime/ptc-runtime/src/index.ts`](../packages/ptc-runtime/ptc-runtime/src/index.ts) defines languages, bindings, requests, and results without selecting an isolation implementation.
+2. **Service Provider:** [`packages/ptc-runtime/ptc-runtime-node/src/index.ts`](../packages/ptc-runtime/ptc-runtime-node/src/index.ts) supplies Node runtime execution.
+3. **Protocol boundary:** [`packages/ptc-runtime/ptc-runtime-node/src/protocol.ts`](../packages/ptc-runtime/ptc-runtime-node/src/protocol.ts) validates cross-process messages, budgets, and error classification. Fields and machine output stay stable English.
+4. **Consumer:** [`packages/core/tool-registry-ptc/src/ptc.ts`](../packages/core/tool-registry-ptc/src/ptc.ts) turns a registered runtime into a model-callable programmatic tool-calling surface.
 
 **Observation:** Replace or disable one Service Provider, confirm that the Consumer request type does not change, and record the earliest resolvable point where the missing provider fails.
 
